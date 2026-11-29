@@ -13,4 +13,5 @@ message CallOptions {
   uint32 Code = 5;
   string Desc = 6;
   uint32 StreamID = 7;
+  string Encoding = 8;
 }

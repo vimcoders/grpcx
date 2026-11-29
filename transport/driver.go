@@ -151,15 +151,20 @@ type Buffer interface {
 // Marshal returns a buffer the caller owns and frees: it can come from the
 // frame pool, in which case Free returns it, or from an encoding that allocates
 // its own bytes, in which case Free is a no-op. Unmarshal only reads the
-// buffer; ownership stays with the caller.
+// buffer; ownership stays with the caller. Name is the content-subtype the codec
+// advertises on the wire, and it is the key the registry resolves a header
+// against.
 //
-// Two implementations exist, and Options.newCodec picks between them from the
-// batching threshold on the client and the server alike. defaultCodec handles
-// proto.Message with protobuf in both directions, using a pool buffer when
-// marshalling, and delegates every other value to the configured encoding.Codec;
-// emptyCodec delegates every value, proto included, and hands out buffers the
-// pool never owns.
+// Two wrappers exist, and Options.generateDefaultCodec picks between them for the
+// built-in entry from the batching threshold. defaultCodec handles proto.Message
+// with protobuf in both directions, using a pool buffer when marshalling, and
+// holds nothing else: a value that is not a proto.Message is refused with
+// Unimplemented there. emptyCodec delegates every value, proto included, and
+// hands out buffers the pool never owns. Every codec a caller registers through
+// WithCodec or WithServerCodec is wrapped in emptyCodec, so a custom encoding
+// never reaches the pool.
 type Codec interface {
+	Name() string
 	Marshal(any) (Buffer, error)
 	Unmarshal(Buffer, any) error
 }

@@ -76,20 +76,20 @@ func WithWriteTimeout(d time.Duration) Option {
 	}
 }
 
-// WithCodec stores c in Options.ecodec exactly as given, nil included: there is
-// no nil check. DialContext reads that field once and builds the client's Codec
-// through Options.newCodec, so this option never touches the Codec field itself.
+// WithCodec registers c as another entry in the options' codec registry, keyed
+// by c.Name(), and stores it exactly as given, nil included: there is no nil
+// check, and a nil c panics the moment a value reaches it through the nil
+// interface.
 //
-// The effect depends on the batching threshold as well as on the value being
-// encoded. With batching off, a proto.Message goes through protobuf in both
-// directions and uses a pool buffer when marshalled, while every other value is
-// handed to c on both the encode and the decode path. With batching on, every
-// value including proto.Message goes to c. A nil c therefore fails whenever a
-// value that would reach it is encoded or decoded: the call through the nil
-// interface panics.
+// A registered entry is always unpooled: RegisterCodec wraps it in an
+// emptyCodec, so every value it encodes, proto.Message included, is handed to c
+// and the bytes never come from the frame pool. The batching threshold does not
+// change that; it only decides the shape of the built-in entry
+// generateDefaultCodec appends, which is what DialContext and
+// DefaultServerOptions register under encoding.Name.
 func WithCodec(c encoding.Codec) Option {
 	return func(t *Options) {
-		t.ecodec = c
+		t.RegisterCodec(c)
 	}
 }
 
@@ -111,17 +111,18 @@ func WithBufSize(n int) Option {
 }
 
 // Options holds the transport configuration shared by the client and the
-// server sides. ecodec is the raw encoding.Codec the options carry; it is not
-// what marshals a frame, because the client and ServerOptions each build their
-// own Codec from it at construction time.
+// server sides. registeredCodecs is the registry a call resolves its codec
+// from: WithCodec appends the entries a caller asks for, and DialContext and
+// DefaultServerOptions append the built-in one through generateDefaultCodec.
+// GetCodec looks an entry up by content-subtype.
 type Options struct {
-	maxStreams   uint32
-	timeout      time.Duration
-	readTimeout  time.Duration
-	writeTimeout time.Duration
-	keepalive    time.Duration
-	ecodec       encoding.Codec
-	bufsize      int
+	maxStreams       uint32
+	timeout          time.Duration
+	readTimeout      time.Duration
+	writeTimeout     time.Duration
+	keepalive        time.Duration
+	bufsize          int
+	registeredCodecs []Codec
 }
 
 // Keepalive returns the period at which an idle connection is pinged. It is
@@ -137,36 +138,61 @@ func (o Options) Timeout() time.Duration {
 	return o.timeout
 }
 
-// newCodec builds the Codec for this configuration, always as a pointer so the
-// Codec field holds one shape whatever the threshold. With batching on it
-// returns an emptyCodec, which keeps every value off the frame pool so a frame
-// queued in the pending batch cannot be handed back before the flush has written
-// it. With batching off it returns a defaultCodec, which marshals proto messages
-// into pooled buffers.
-func (o Options) newCodec() Codec {
+// generateDefaultCodec builds the built-in entry the transport registers under
+// encoding.Name, always as a pointer so the registry holds one shape whatever
+// the threshold. With batching on it returns an emptyCodec, which keeps every
+// value off the frame pool so a frame queued in the pending batch cannot be
+// handed back before the flush has written it. With batching off it returns a
+// defaultCodec, which marshals proto messages into pooled buffers.
+func (o Options) generateDefaultCodec() Codec {
 	if o.bufsize > 0 {
-		return &emptyCodec{o.ecodec}
+		return &emptyCodec{encoding.GetCodec(encoding.Name)}
 	}
-	return &defaultCodec{o.ecodec}
+	return &defaultCodec{}
+}
+
+// RegisterCodec appends codec to the registry, wrapped so every value it
+// encodes stays off the frame pool. The entry is keyed by codec.Name(), which
+// is what a request header carries as its content-subtype; entries registered
+// under the same name are not deduplicated, and GetCodec returns the first
+// match.
+func (o *Options) RegisterCodec(codec encoding.Codec) {
+	o.registeredCodecs = append(o.registeredCodecs, &emptyCodec{codec})
+}
+
+// GetCodec resolves contentSubtype to the first registered entry that advertises
+// it, compared as given: a lookup is case-sensitive even though the process-wide
+// registry lowercases names on insert. A miss reports Unimplemented rather than
+// substituting another codec, so a header naming a subtype this side does not
+// have fails instead of silently decoding with the wrong wire format.
+func (o Options) GetCodec(contentSubtype string) (Codec, error) {
+	for _, v := range o.registeredCodecs {
+		if v.Name() == contentSubtype {
+			return v, nil
+		}
+	}
+	return nil, status.Unimplemented.Err()
 }
 
 // DefaultOptions returns the transport configuration with every field set to
 // its package default.
 func DefaultOptions() Options {
-	return Options{
+	opt := Options{
 		timeout:      defaultTimeout,
 		maxStreams:   defaultMaxStreams,
-		ecodec:       encoding.GetCodec(encoding.Name),
 		readTimeout:  defaultReadTimeout,
 		writeTimeout: defaultWriteTimeout,
 		keepalive:    defaultKeepalive,
 	}
+	return opt
 }
 
 // client is the RoundTripper implementation: it owns the connection, the
-// stream table and the receive loop that demultiplexes responses. Codec is the
-// encoder for the header and the bodies; it is built once in DialContext from
-// Options.newCodec, so the batching threshold decides whether proto messages
+// stream table and the receive loop that demultiplexes responses. The codec it
+// encodes and decodes with comes from the embedded registry: Invoke and
+// RoundTrip resolve encoding.Name, and the receive loop decodes the reply
+// header with the same entry. DialContext appends that entry once through
+// generateDefaultCodec, so the batching threshold decides whether proto messages
 // take a pooled buffer.
 type client struct {
 	Options
@@ -176,7 +202,6 @@ type client struct {
 	streamID uint32
 	sync.Once
 	sync.RWMutex
-	Codec
 }
 
 // Dial connects to endpoint over TCP with the background context.
@@ -190,10 +215,11 @@ func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 // only reaches Ping, so a slow dial is bounded by the package default.
 //
 // opts are applied twice: once inside newChannel for the connection, and once
-// here into a fresh Options so the client can read ecodec and build its Codec.
-// Codec comes from Options.newCodec: with batching on it is an emptyCodec, so a
-// frame queued in the pending batch is never handed back to the pool before the
-// flush has written it.
+// here into a fresh Options so the client has its own registry. The built-in
+// entry is appended last through generateDefaultCodec, after every option has
+// run, so the batching threshold is already final when its shape is chosen: with
+// batching on it is an emptyCodec, and a frame queued in the pending batch is
+// never handed back to the pool before the flush has written it.
 func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTripper, error) {
 	d := net.Dialer{
 		Timeout: defaultTimeout,
@@ -207,11 +233,11 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 	for _, o := range opts {
 		o(&opt)
 	}
+	opt.registeredCodecs = append(opt.registeredCodecs, opt.generateDefaultCodec())
 	rt := &client{
 		SendCloser: ch,
 		Options:    opt,
 		streams:    make(map[uint32]*clientStream),
-		Codec:      opt.newCodec(),
 	}
 	go func() {
 		if err := rt.Handle(context.WithoutCancel(ctx), ch); err != nil {
@@ -245,7 +271,11 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 // the header and payload to it. A frame whose stream is already gone is
 // discarded so the next frame stays on a boundary.
 func (c *client) interceptor(ctx context.Context, recv Recver) error {
-	opts, err := decodeCallOptions(recv)
+	codec, err := c.GetCodec(encoding.Name)
+	if err != nil {
+		return err
+	}
+	opts, err := decodeCallOptions(recv, codec)
 	if err != nil {
 		return err
 	}
@@ -332,30 +362,36 @@ func (c *client) getStream(sid uint32) *clientStream {
 	return c.streams[sid]
 }
 
-// Invoke performs one unary call: it encodes req through the client's Codec,
-// hands the bytes to RoundTrip, then decodes the reply into reply. The header,
-// the stream id, the caller deadline and the status check all belong to
-// RoundTrip. grpc.CallOption values are accepted for interface compatibility
-// and ignored; metadata and the deadline travel through ctx.
+// Invoke performs one unary call: it encodes req through the codec registered
+// under encoding.Name, hands the bytes to RoundTrip, then decodes the reply into
+// reply with that same codec. The header, the stream id, the caller deadline and
+// the status check all belong to RoundTrip. grpc.CallOption values are accepted
+// for interface compatibility and ignored; metadata and the deadline travel
+// through ctx.
 //
 // The request buffer is freed when Invoke returns, and the header buffer when
 // RoundTrip returns. On the success path RoundTrip has already received the
 // reply, so both frames are on the wire. On an error, or under batching, a
 // frame can still be pending when its buffer goes back to the pool.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
-	b, err := c.Marshal(req)
+	codec, err := c.Options.GetCodec(encoding.Name)
+	if err != nil {
+		return err
+	}
+	b, err := codec.Marshal(req)
 	if err != nil {
 		return err
 	}
 	defer b.Free()
 	response, err := c.RoundTrip(ctx, b.ReadOnlyData(), &CallOptions{
 		FullMethodName: method,
+		Encoding:       encoding.Name,
 	})
 	if err != nil {
 		return err
 	}
 	defer response.Free()
-	if err := c.Unmarshal(response, reply); err != nil {
+	if err := codec.Unmarshal(response, reply); err != nil {
 		return err
 	}
 	return nil
@@ -372,10 +408,18 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // this transport's table and the call would fail. A reply whose code is not OK
 // is freed here and comes back as a status error with that code and description.
 //
-// The header is encoded through the client's Codec and freed on return. With
-// batching off the write has already completed by then; with batching on the
-// header and the payload can both still sit in the pending batch.
+// The header is encoded through the codec registered under encoding.Name and
+// freed on return. With batching off the write has already completed by then; with
+// batching on the header and the payload can both still sit in the pending batch.
+//
+// A registry with no entry under encoding.Name is reported before the stream is
+// allocated, so a transport that never registered its built-in codec fails the
+// call instead of writing a header nothing can decode.
 func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
+	codec, err := c.Options.GetCodec(encoding.Name)
+	if err != nil {
+		return nil, err
+	}
 	s, err := c.createStream(ctx)
 	if err != nil {
 		return nil, err
@@ -383,7 +427,11 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	// The half-close is best effort: a failure to send it is already covered by
 	// whatever error the call returns.
 	defer func() { _ = s.CloseSend() }()
-	in := api.CallOptions{StreamID: s.id}
+	// The header names the built-in subtype unless a caller option overrides it:
+	// RoundTrip is the path Ping takes, and it passes no CallOption at all, so
+	// the default has to come from here for the header to be decodable by the
+	// peer's built-in entry.
+	in := api.CallOptions{StreamID: s.id, Encoding: encoding.Name}
 	for _, o := range opts {
 		o.apply(&in)
 	}
@@ -395,7 +443,7 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 			in.Metadatas = append(in.Metadatas, k, v)
 		}
 	}
-	h, err := c.Marshal(&in)
+	h, err := codec.Marshal(&in)
 	if err != nil {
 		return nil, err
 	}

@@ -23,11 +23,10 @@ func UnaryServerInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOptio
 	return transport.UnaryServerInterceptor(interceptor)
 }
 
-// WithServerCodec stores the codec in the transport options and rebuilds the
-// server Codec from it, keeping the batching choice intact. It can be passed
-// before or after WithServerBufSize: the later of the two re-derives the Codec.
-// The request header is still decoded with the built-in codec of package
-// encoding whatever is configured here.
+// WithServerCodec registers the codec in the transport options' codec registry
+// under its own name, unpooled whatever the batching threshold. A request only
+// uses it when its header names that content-subtype; the header itself is
+// always decoded with the entry registered under encoding.Name.
 func WithServerCodec(codec encoding.Codec) ServerOption {
 	return transport.WithServerCodec(codec)
 }
@@ -46,9 +45,11 @@ func WithServerWriteTimeout(d time.Duration) ServerOption {
 	return transport.WithServerWriteTimeout(d)
 }
 
-// WithServerBufSize applies the byte threshold and rebuilds the server Codec:
-// an unpooled codec while the threshold is positive, the pool-backed codec when
-// it is non-positive, which also turns batching off.
+// WithServerBufSize applies the byte threshold the built-in codec entry is
+// derived from: the unpooled entry while the threshold is positive, the
+// pool-backed entry when it is non-positive, which also turns batching off. A
+// custom codec registered through WithServerCodec keeps its unpooled wrapping
+// either way.
 func WithServerBufSize(n int) ServerOption {
 	return transport.WithServerBufSize(n)
 }
@@ -73,10 +74,7 @@ type Server struct {
 // never applied later, so the interceptor has to be installed at construction
 // time; the service itself is registered through RegisterService.
 func NewServer(opts ...ServerOption) *Server {
-	defaultOptions := transport.DefaultServerOptions()
-	for _, v := range opts {
-		v(&defaultOptions)
-	}
+	defaultOptions := transport.DefaultServerOptions(opts...)
 	return &Server{
 		Handler:          &defaultOptions,
 		ServiceRegistrar: &defaultOptions,

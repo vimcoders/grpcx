@@ -17,8 +17,7 @@
 package encoding
 
 import (
-	"encoding/json"
-
+	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/protobuf/proto"
 )
@@ -29,8 +28,10 @@ const Name = "proto"
 // Codec is an alias for encoding.Codec.
 type Codec encoding.Codec
 
-// codec is the proto codec: protobuf for a proto.Message, encoding/json
-// otherwise.
+// codec is the proto codec. It handles proto.Message only: protobuf in both
+// directions, and Unimplemented for every other type. grpcx has one wire format,
+// so a value that is not a proto.Message is refused instead of being encoded some
+// other way — a transport that wants another format registers its own codec.
 type codec struct{}
 
 // Name implements [encoding.Codec].
@@ -43,9 +44,8 @@ func (c codec) Marshal(v any) ([]byte, error) {
 	switch vv := v.(type) {
 	case proto.Message:
 		return proto.Marshal(vv)
-	default:
-		return json.Marshal(v)
 	}
+	return nil, status.Unimplemented.Err()
 }
 
 // Unmarshal implements [encoding.Codec].
@@ -53,9 +53,8 @@ func (c codec) Unmarshal(p []byte, v any) error {
 	switch vv := v.(type) {
 	case proto.Message:
 		return proto.Unmarshal(p, vv)
-	default:
-		return json.Unmarshal(p, vv)
 	}
+	return status.Unimplemented.Err()
 }
 
 var defaultCodec = &codec{}
@@ -66,10 +65,10 @@ func GetCodec(contentSubtype string) encoding.Codec {
 	return defaultCodec
 }
 
-// Marshal encodes msg with the built-in codec. The transport does not route the
-// call header through it: the header is marshalled by the client and server
-// Codecs instead. It remains as the built-in entry point for a caller that
-// wants that encoding explicitly.
+// Marshal encodes msg through the built-in codec: protobuf for a proto.Message,
+// Unimplemented for anything else. The transport does not route the call header
+// through it — the header is marshalled by the client and server Codecs — so this
+// stays the entry point for a caller that wants that encoding explicitly.
 func Marshal(msg any) ([]byte, error) {
 	codec := GetCodec(Name)
 	return codec.Marshal(msg)

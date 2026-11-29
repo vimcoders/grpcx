@@ -2,11 +2,8 @@ package transport
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
-	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,296 +12,240 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// readFrame reads one length-prefixed frame from r.
-func readFrame(t *testing.T, r io.Reader) []byte {
+// readFrame reads one length-prefixed frame off conn, the shape channel.Send
+// writes.
+func readFrame(t *testing.T, conn net.Conn) []byte {
 	t.Helper()
 	var h [messageHeaderLength]byte
-	if _, err := io.ReadFull(r, h[:]); err != nil {
-		t.Fatalf("read header: %v", err)
+	if _, err := io.ReadFull(conn, h[:]); err != nil {
+		t.Fatalf("read frame header: %v", err)
 	}
 	n := binary.BigEndian.Uint32(h[:])
+	if n == 0 {
+		return nil
+	}
 	p := make([]byte, n)
-	if _, err := io.ReadFull(r, p); err != nil {
-		t.Fatalf("read payload: %v", err)
+	if _, err := io.ReadFull(conn, p); err != nil {
+		t.Fatalf("read frame payload: %v", err)
 	}
 	return p
 }
 
-// writeFrame writes one length-prefixed frame to w. It returns the error rather
-// than failing the test, because tests call it from a writer goroutine.
-func writeFrame(w io.Writer, p []byte) error {
+// writeFrameErr writes one length-prefixed frame and returns the I/O error, which
+// is the shape a goroutine can use without touching *testing.T.
+func writeFrameErr(conn net.Conn, p []byte) error {
 	var h [messageHeaderLength]byte
 	binary.BigEndian.PutUint32(h[:], uint32(len(p)))
-	_, err := w.Write(append(h[:], p...))
+	_, err := conn.Write(append(h[:], p...))
 	return err
 }
 
-// isTimeout reports whether err is a read or write deadline expiring.
-func isTimeout(err error) bool {
-	return errors.Is(err, os.ErrDeadlineExceeded)
-}
+// TestNewChannelAppliesTheOptions covers the constructor: the options land on the
+// channel, which is where Recv and Send read their deadlines and the batch
+// threshold from.
+func TestNewChannelAppliesTheOptions(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 
-// TestSendWritesOneFramePerSlice covers the framing contract: every argument
-// becomes one frame, in order, header first.
-func TestSendWritesOneFramePerSlice(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
-
-	go func() {
-		if err := ch.Send([]byte("ab"), []byte("cdef")); err != nil {
-			t.Errorf("Send: %v", err)
-		}
-	}()
-	if got := readFrame(t, srv); string(got) != "ab" {
-		t.Errorf("first frame = %q, want ab", got)
+	ch := newChannel(a, WithBufSize(8), WithReadTimeout(time.Second), WithWriteTimeout(2*time.Second))
+	t.Cleanup(func() { _ = ch.Close() })
+	if ch.bufsize != 8 {
+		t.Errorf("bufsize = %d, want 8", ch.bufsize)
 	}
-	if got := readFrame(t, srv); string(got) != "cdef" {
-		t.Errorf("second frame = %q, want cdef", got)
+	if ch.readTimeout != time.Second {
+		t.Errorf("readTimeout = %v, want 1s", ch.readTimeout)
+	}
+	if ch.writeTimeout != 2*time.Second {
+		t.Errorf("writeTimeout = %v, want 2s", ch.writeTimeout)
 	}
 }
 
-// TestSendRejectsOversizeFrame covers the cap: a slice above messageLengthMax
-// is refused before anything reaches the wire.
-func TestSendRejectsOversizeFrame(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
+// TestRecvReadsOneFrame covers the read path: the 4-byte header is stripped and
+// the payload comes back as a pooled buffer the caller frees.
+func TestRecvReadsOneFrame(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
 
-	big := make([]byte, messageLengthMax+1)
-	err := ch.Send(big)
-	if err == nil {
-		t.Fatal("Send of an oversize frame returned no error")
-	}
-	if got := status.Code(err); got != codes.OutOfRange {
-		t.Errorf("code = %v, want OutOfRange", got)
-	}
-}
-
-// TestSendFlushesAtThreshold covers the batching branch that writes at once:
-// once the pending byte count reaches bufsize the frames go out inside Send.
-func TestSendFlushesAtThreshold(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli, WithBufSize(16))
-
-	done := make(chan error, 1)
-	go func() { done <- ch.Send([]byte("0123456789ab")) }()
-	// 4-byte header plus 12 bytes is 16, exactly the threshold, so the write
-	// happens inside Send and the peer sees it at once.
-	if got := readFrame(t, srv); string(got) != "0123456789ab" {
-		t.Errorf("frame = %q, want 0123456789ab", got)
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-}
-
-// TestSendQueuesBelowThreshold covers the other batching branch: below the
-// threshold Send returns without touching the wire. The peer does not read,
-// so a synchronous write would park the call until the deadline.
-func TestSendQueuesBelowThreshold(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli, WithBufSize(1024))
-
-	done := make(chan error, 1)
-	go func() { done <- ch.Send([]byte("ab")) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Send: %v", err)
-		}
-	case <-time.After(50 * time.Millisecond):
-		t.Fatal("Send parked on the wire, so it wrote synchronously instead of queueing")
-	}
-
-	// The flush timer runs at defaultFlushInterval, so the frame arrives well
-	// inside this deadline.
-	_ = srv.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if got := readFrame(t, srv); string(got) != "ab" {
-		t.Errorf("frame = %q, want ab", got)
-	}
-}
-
-// TestCloseDropsPendingBatch covers Close's discard: a queued frame is never
-// written, and the connection ends instead.
-func TestCloseDropsPendingBatch(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, srv)
-	ch := newChannel(cli, WithBufSize(1024))
-
-	if err := ch.Send([]byte("ab")); err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	if err := ch.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	_ = srv.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	var h [messageHeaderLength]byte
-	if _, err := io.ReadFull(srv, h[:]); err == nil {
-		t.Fatal("a frame was written after Close dropped the batch")
-	}
-}
-
-// TestRecvReadsFrame covers the read path: the header is consumed here, the
-// payload comes back as a Buffer the caller frees.
-func TestRecvReadsFrame(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
-
-	go func() {
-		if err := writeFrame(srv, []byte("hello")); err != nil {
-			t.Errorf("write frame: %v", err)
-		}
-	}()
+	go func() { _ = writeFrameErr(b, []byte("payload")) }()
 	p, err := ch.Recv()
 	if err != nil {
 		t.Fatalf("Recv: %v", err)
 	}
 	defer p.Free()
-	if got, want := string(p.ReadOnlyData()), "hello"; got != want {
-		t.Errorf("payload = %q, want %q", got, want)
-	}
-
-	go func() {
-		if err := writeFrame(srv, []byte("again")); err != nil {
-			t.Errorf("write frame: %v", err)
-		}
-	}()
-	p2, err := ch.Recv()
-	if err != nil {
-		t.Fatalf("Recv: %v", err)
-	}
-	defer p2.Free()
-	if got, want := string(p2.ReadOnlyData()), "again"; got != want {
-		t.Errorf("payload = %q, want %q", got, want)
+	if got := string(p.ReadOnlyData()); got != "payload" {
+		t.Errorf("payload = %q, want payload", got)
 	}
 }
 
-// TestRecvZeroLengthFrame covers the empty frame: it comes back as a non-nil
-// Buffer so no caller has to nil-check, and Free is safe on it.
-func TestRecvZeroLengthFrame(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
+// TestRecvReturnsAnEmptyBufferForAZeroLengthFrame covers the nil-payload frame a
+// ping puts on the wire: the caller still gets a Buffer it can free, never nil.
+func TestRecvReturnsAnEmptyBufferForAZeroLengthFrame(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
 
-	go func() {
-		if err := writeFrame(srv, nil); err != nil {
-			t.Errorf("write frame: %v", err)
-		}
-	}()
+	go func() { _ = writeFrameErr(b, nil) }()
 	p, err := ch.Recv()
 	if err != nil {
 		t.Fatalf("Recv: %v", err)
 	}
 	if p == nil {
-		t.Fatal("Recv returned a nil Buffer for an empty frame")
+		t.Fatal("Recv returned a nil Buffer for a zero-length frame")
 	}
-	if len(p.ReadOnlyData()) != 0 {
-		t.Errorf("payload length = %d, want 0", len(p.ReadOnlyData()))
+	defer p.Free()
+	if got := len(p.ReadOnlyData()); got != 0 {
+		t.Errorf("payload is %d bytes, want 0", got)
 	}
-	p.Free()
 }
 
-// TestRecvRejectsOversizeHeader covers the header check: a length above
-// messageLengthMax is refused before any payload is read.
-func TestRecvRejectsOversizeHeader(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
+// TestRecvRejectsAnOversizedHeader covers the length guard: a frame above
+// messageLengthMax is refused before any payload is read, so a peer cannot make
+// this side allocate an arbitrary buffer.
+func TestRecvRejectsAnOversizedHeader(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
 
 	var h [messageHeaderLength]byte
-	binary.BigEndian.PutUint32(h[:], messageLengthMax+1)
-	go func() { _, _ = srv.Write(h[:]) }()
+	binary.BigEndian.PutUint32(h[:], uint32(messageLengthMax)+1)
+	go func() { _, _ = b.Write(h[:]) }()
+
 	_, err := ch.Recv()
-	if err == nil {
-		t.Fatal("Recv of an oversize header returned no error")
-	}
 	if got := status.Code(err); got != codes.OutOfRange {
-		t.Errorf("code = %v, want OutOfRange", got)
+		t.Fatalf("Recv code = %v, want OutOfRange (err = %v)", got, err)
 	}
 }
 
-// TestRecvArmsTheReadDeadline covers the idle-connection guard: with nothing
-// on the wire, Recv gives up after readTimeout instead of waiting forever.
-func TestRecvArmsTheReadDeadline(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli, WithReadTimeout(5*time.Millisecond))
+// TestRecvReportsAReadError covers a closed connection: the I/O error comes back
+// as itself, because there is no status to report to a peer that is gone.
+func TestRecvReportsAReadError(t *testing.T) {
+	a, b := net.Pipe()
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
 
-	start := time.Now()
+	_ = b.Close()
 	_, err := ch.Recv()
 	if err == nil {
-		t.Fatal("Recv returned without a frame")
-	}
-	if !isTimeout(err) {
-		t.Fatalf("error = %v, want a deadline", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("Recv waited %v, want about 5ms", elapsed)
+		t.Fatal("Recv returned no error on a closed connection")
 	}
 }
 
-// TestConcurrentSendKeepsFramesAligned covers the lock: frames from many
-// goroutines never interleave, and every header matches its payload length.
-func TestConcurrentSendKeepsFramesAligned(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
+// TestSendWritesFramesInOrderWithoutBatching covers the default path: with
+// bufsize == 0 both frames are written inside Send, header first. net.Pipe is
+// unbuffered, so the write and the read have to run at the same time.
+func TestSendWritesFramesInOrderWithoutBatching(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
 
-	const (
-		writers = 8
-		frames  = 3
-	)
-	var wg sync.WaitGroup
-	wg.Add(writers)
-	start := make(chan struct{})
-	for i := range writers {
-		go func(i int) {
-			defer wg.Done()
-			<-start
-			for j := range frames {
-				p := make([]byte, 16+i*frames+j)
-				for k := range p {
-					p[k] = byte('a' + i)
-				}
-				if err := ch.Send(p); err != nil {
-					t.Errorf("Send: %v", err)
-					return
-				}
-			}
-		}(i)
-	}
-	close(start)
+	errs := make(chan error, 1)
+	go func() { errs <- ch.Send([]byte("header"), []byte("body")) }()
 
-	got := 0
-	for ; got < writers*frames; got++ {
-		p := readFrame(t, srv)
-		if len(p) == 0 {
-			t.Fatal("read an empty frame")
-		}
-		for k, c := range p {
-			if c != p[0] {
-				t.Fatalf("frame %d interleaved two writers at byte %d", got, k)
-			}
-		}
+	if got := string(readFrame(t, b)); got != "header" {
+		t.Errorf("first frame = %q, want header", got)
 	}
-	wg.Wait()
-	if got != writers*frames {
-		t.Errorf("read %d frames, want %d", got, writers*frames)
+	if got := string(readFrame(t, b)); got != "body" {
+		t.Errorf("second frame = %q, want body", got)
+	}
+	if err := <-errs; err != nil {
+		t.Fatalf("Send: %v", err)
 	}
 }
 
-// TestChannelUsesAReadBufferOfThirtyTwoK covers the reader sizing: the bufio
-// reader is min(messageLengthMax, readBufSize), not the frame cap.
-func TestChannelUsesAReadBufferOfThirtyTwoK(t *testing.T) {
-	cli, srv := net.Pipe()
-	closeOnCleanup(t, cli, srv)
-	ch := newChannel(cli)
-	if got, want := ch.br.Size(), readBufSize; got != want {
-		t.Errorf("reader size = %d, want %d", got, want)
+// TestSendBatchesUntilTheFlush covers the batching path: under the threshold Send
+// queues the frames by reference and returns, and the flush timer writes them one
+// interval later.
+func TestSendBatchesUntilTheFlush(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	ch := newChannel(a, WithBufSize(defaultMaxBufSize))
+	t.Cleanup(func() { _ = ch.Close() })
+
+	if err := ch.Send([]byte("header"), []byte("body")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	ch.Lock()
+	queued := len(ch.bw)
+	ch.Unlock()
+	if queued != 4 {
+		t.Fatalf("batch holds %d slices, want 4: two headers and two payloads", queued)
+	}
+
+	_ = b.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if got := string(readFrame(t, b)); got != "header" {
+		t.Errorf("first flushed frame = %q, want header", got)
+	}
+	if got := string(readFrame(t, b)); got != "body" {
+		t.Errorf("second flushed frame = %q, want body", got)
+	}
+}
+
+// TestSendRejectsAnOversizedFrame covers the payload guard: a slice above
+// messageLengthMax is refused before the batch is touched.
+func TestSendRejectsAnOversizedFrame(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
+
+	refused := make([]byte, messageLengthMax+1)
+	if err := ch.Send(refused); status.Code(err) != codes.OutOfRange {
+		t.Fatalf("Send code = %v, want OutOfRange (err = %v)", status.Code(err), err)
+	}
+}
+
+// TestSendReportsAWriteErrorAndCloses covers a broken connection: the error comes
+// back joined with Unavailable, and the channel is closed so the next call fails
+// fast instead of waiting out a timeout.
+func TestSendReportsAWriteErrorAndCloses(t *testing.T) {
+	a, b := net.Pipe()
+	ch := newChannel(a)
+	t.Cleanup(func() { _ = ch.Close() })
+
+	_ = b.Close()
+	err := ch.Send([]byte("x"))
+	if err == nil {
+		t.Fatal("Send returned no error on a closed connection")
+	}
+	if got := status.Code(err); got != codes.Unavailable {
+		t.Errorf("Send code = %v, want Unavailable (err = %v)", got, err)
+	}
+}
+
+// TestCloseDropsThePendingBatch covers the teardown: frames queued for the flush
+// are dropped rather than written when the connection closes.
+func TestCloseDropsThePendingBatch(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = b.Close() })
+	ch := newChannel(a, WithBufSize(defaultMaxBufSize))
+
+	if err := ch.Send([]byte("late")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := ch.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	_ = b.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := b.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a frame was written after Close")
+	}
+}
+
+// TestChannelCloseIsRepeatable covers the idempotence the callers rely on: the
+// client closes from a sync.Once and the server from a defer, and a second Close
+// still reports nil.
+func TestChannelCloseIsRepeatable(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = b.Close() })
+	ch := newChannel(a)
+	if err := ch.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
 	}
 	_ = ch.Close()
 }

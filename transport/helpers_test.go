@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
@@ -18,167 +17,41 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// echoImpl is the service every end-to-end test registers: it answers with the
-// request message plus "!", and fails the call whose message matches failOn so a
-// handler error can be observed without the connection going away.
-type echoImpl struct {
-	api.UnimplementedEchoServiceServer
-
-	failOn string
-	panics bool
-	delay  time.Duration
-}
-
-// Echo implements api.EchoServiceServer.
-func (e *echoImpl) Echo(_ context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
-	if e.delay > 0 {
-		time.Sleep(e.delay)
-	}
-	if e.panics {
-		panic("test: handler panicked")
-	}
-	if e.failOn != "" && req.Message == e.failOn {
-		return nil, status.Error(codes.InvalidArgument, "test: handler failed")
-	}
-	return &api.EchoResponse{Message: req.Message + "!"}, nil
-}
-
-// fakeSender records every frame it is handed, flattened in call order, and
-// counts its closes. It satisfies SendCloser, so it can stand in for a channel.
-type fakeSender struct {
-	mu     sync.Mutex
-	frames [][]byte
-	err    error
-	closes int
-}
-
-// Send implements Sender.
-func (f *fakeSender) Send(p ...[]byte) error {
-	if f.err != nil {
-		return f.err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, b := range p {
-		f.frames = append(f.frames, append([]byte(nil), b...))
-	}
-	return nil
-}
-
-// Close implements io.Closer.
-func (f *fakeSender) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.closes++
-	return nil
-}
-
-func (f *fakeSender) sent() [][]byte {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([][]byte{}, f.frames...)
-}
-
-// fakeRecver hands out its frames in order, then err (io.EOF when unset). Its
-// frames are Buffers because every reader gives back what it read with Free.
-type fakeRecver struct {
-	mu     sync.Mutex
-	frames []Buffer
-	err    error
-}
-
-func (f *fakeRecver) Recv() (Buffer, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.frames) == 0 {
-		if f.err != nil {
-			return nil, f.err
-		}
-		return nil, io.EOF
-	}
-	p := f.frames[0]
-	f.frames = f.frames[1:]
-	return p, nil
-}
-
-func (f *fakeRecver) remaining() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.frames)
-}
-
-// fakeChannel is a Channel over a fakeSender and a fakeRecver, so a server
-// interceptor can be driven without a socket.
-type fakeChannel struct {
-	fakeSender
-	recver fakeRecver
-}
-
-func (c *fakeChannel) Recv() (Buffer, error) { return c.recver.Recv() }
-
-// closeOnCleanup closes every connection when the test ends.
-func closeOnCleanup(t *testing.T, conns ...net.Conn) {
-	t.Helper()
-	t.Cleanup(func() {
-		for _, c := range conns {
-			_ = c.Close()
-		}
-	})
-}
-
-// fixedCodec returns the same bytes for every value, which makes it
-// distinguishable from the built-in proto codec on the wire.
-type fixedCodec struct {
-	out []byte
-	err error
-}
-
-// Name implements encoding.Codec.
-func (f fixedCodec) Name() string { return "fixed" }
-
-// Marshal implements encoding.Codec.
-func (f fixedCodec) Marshal(any) ([]byte, error) { return f.out, f.err }
-
-// Unmarshal implements encoding.Codec.
-func (f fixedCodec) Unmarshal([]byte, any) error { return nil }
-
-// pooledPayload copies b into a pooled buffer, the way the channel hands a frame
-// to its reader.
-func pooledPayload(b []byte) defaultBuffer {
-	p := getmbuf(len(b))
-	copy(p, b)
-	return p[:len(b)]
-}
-
-// countingBuffer is a Buffer that counts its Free calls, so a test can prove the
-// side that took a frame off a connection gave it back exactly once.
+// countingBuffer is a Buffer with a free counter, so a test can prove that the
+// frame it handed out came back to the pool exactly once.
 type countingBuffer struct {
-	data  []byte
-	mu    sync.Mutex
-	freed int
+	b     []byte
+	frees atomic.Int32
 }
 
-// Free implements Buffer.
-func (b *countingBuffer) Free() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.freed++
+// Free counts the call instead of returning the bytes to the pool.
+func (c *countingBuffer) Free() {
+	c.frees.Add(1)
 }
 
-// ReadOnlyData implements Buffer.
-func (b *countingBuffer) ReadOnlyData() []byte { return b.data }
-
-func (b *countingBuffer) freeCount() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.freed
+// ReadOnlyData returns the bytes as they are.
+func (c *countingBuffer) ReadOnlyData() []byte {
+	return c.b
 }
 
+// freeCount is how many times Free ran.
+func (c *countingBuffer) freeCount() int {
+	return int(c.frees.Load())
+}
+
+// countingPayload wraps b in a Buffer whose frees the test can read back.
 func countingPayload(b []byte) *countingBuffer {
-	return &countingBuffer{data: append([]byte(nil), b...)}
+	return &countingBuffer{b: b}
 }
 
-// mustMarshal marshals m with the package codec.
+// pooledPayload returns b as a pool-backed defaultBuffer, the shape channel.Recv
+// hands out on a non-empty frame.
+func pooledPayload(b []byte) defaultBuffer {
+	return defaultBuffer(b)
+}
+
+// mustMarshal encodes m with the built-in proto codec and fails the test if it
+// cannot.
 func mustMarshal(t *testing.T, m any) []byte {
 	t.Helper()
 	b, err := encoding.Marshal(m)
@@ -188,14 +61,151 @@ func mustMarshal(t *testing.T, m any) []byte {
 	return b
 }
 
-// headerFrame is a request header ready to be read by fakeRecver.
-func headerFrame(t *testing.T, opts *api.CallOptions) defaultBuffer {
+// fakeRecver serves the queued frames in order, so a test can drive the read
+// side of a call without a socket. An empty queue reads as a zero-length frame,
+// which is what a peer sends for a nil payload.
+type fakeRecver struct {
+	frames []Buffer
+	err    error
+}
+
+// Recv pops the next queued frame.
+func (f *fakeRecver) Recv() (Buffer, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if len(f.frames) == 0 {
+		return emptyBuffer(nil), nil
+	}
+	b := f.frames[0]
+	f.frames = f.frames[1:]
+	return b, nil
+}
+
+// remaining is how many frames are still queued, which is how a test checks that
+// a handler consumed exactly one request.
+func (f *fakeRecver) remaining() int {
+	return len(f.frames)
+}
+
+// fakeSender records every frame it is handed, so a test can assert the wire
+// shape of one message: header frame first, payload frame second.
+type fakeSender struct {
+	mu     sync.Mutex
+	frames [][]byte
+	err    error
+	closes int
+}
+
+// Send copies the frames into the log. It refuses before copying when err is
+// set, the way a broken connection fails the whole write.
+func (f *fakeSender) Send(p ...[]byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	for _, b := range p {
+		f.frames = append(f.frames, append([]byte(nil), b...))
+	}
+	return nil
+}
+
+// Close counts the calls, so a test can prove a handler does not close the
+// connection it was handed.
+func (f *fakeSender) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closes++
+	return nil
+}
+
+// sent returns a copy of the frame log.
+func (f *fakeSender) sent() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]byte{}, f.frames...)
+}
+
+// fakeChannel is one connection seen as both ends of the framing: the server
+// handlers take a Channel, and the tests drive it from a queue on the read side
+// and a log on the write side.
+type fakeChannel struct {
+	recver fakeRecver
+	sender fakeSender
+}
+
+// Send implements Sender.
+func (f *fakeChannel) Send(p ...[]byte) error {
+	return f.sender.Send(p...)
+}
+
+// Recv implements Recver.
+func (f *fakeChannel) Recv() (Buffer, error) {
+	return f.recver.Recv()
+}
+
+// sent returns the frames written through the channel.
+func (f *fakeChannel) sent() [][]byte {
+	return f.sender.sent()
+}
+
+// echoImpl answers Echo by appending "!", which makes a reply distinguishable
+// from its request.
+type echoImpl struct {
+	api.UnimplementedEchoServiceServer
+}
+
+// Echo implements api.EchoServiceServer.
+func (e *echoImpl) Echo(_ context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
+	return &api.EchoResponse{Message: req.Message + "!"}, nil
+}
+
+// fixedCodec is a codec that returns fixed bytes and can be told to fail, so a
+// test can reach the error branches of the wrappers and the sender.
+type fixedCodec struct {
+	out []byte
+	err error
+}
+
+// Name implements encoding.Codec; it is the content-subtype a header names to
+// select this entry.
+func (c fixedCodec) Name() string {
+	return "fixed"
+}
+
+// Marshal implements encoding.Codec.
+func (c fixedCodec) Marshal(any) ([]byte, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.out, nil
+}
+
+// Unmarshal implements encoding.Codec.
+func (c fixedCodec) Unmarshal([]byte, any) error {
+	return c.err
+}
+
+// protoCodec returns the built-in codec of package encoding, which the transport
+// uses for the call header and for proto bodies while batching is off.
+func protoCodec() encoding.Codec {
+	return encoding.GetCodec(encoding.Name)
+}
+
+// headerFrame is a request header ready to be read by fakeRecver. A header that
+// names no content-subtype gets the built-in one, which is what client.Invoke
+// puts on the wire; a test that wants a miss sets it to something else.
+func headerFrame(t *testing.T, opts *api.CallOptions) Buffer {
 	t.Helper()
+	if opts.Encoding == "" {
+		opts.Encoding = encoding.Name
+	}
 	return pooledPayload(mustMarshal(t, opts))
 }
 
 // payloadFrame is a message body ready to be read by fakeRecver.
-func payloadFrame(t *testing.T, m any) defaultBuffer {
+func payloadFrame(t *testing.T, m any) Buffer {
 	t.Helper()
 	return pooledPayload(mustMarshal(t, m))
 }
@@ -209,11 +219,13 @@ func newTestClient(t *testing.T, conn net.Conn, opts ...Option) *client {
 	for _, v := range opts {
 		v(&o)
 	}
+	// Mirror DialContext: the built-in entry is appended after every option has
+	// run, so its shape follows the final batching threshold.
+	o.registeredCodecs = append(o.registeredCodecs, o.generateDefaultCodec())
 	c := &client{
 		SendCloser: ch,
 		Options:    o,
 		streams:    make(map[uint32]*clientStream),
-		Codec:      o.newCodec(),
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	go func() { _ = c.Handle(ctx, ch) }()
@@ -230,10 +242,7 @@ func newTestClient(t *testing.T, conn net.Conn, opts ...Option) *client {
 func startPipeServer(t *testing.T, opts ...ServerOption) (cli *client, cancel context.CancelFunc, handleErr <-chan error) {
 	t.Helper()
 	cliConn, srvConn := net.Pipe()
-	so := DefaultServerOptions()
-	for _, v := range opts {
-		v(&so)
-	}
+	so := DefaultServerOptions(opts...)
 	ctx, stop := context.WithCancel(context.Background())
 	errs := make(chan error, 1)
 	go func() { errs <- so.Handle(ctx, srvConn) }()
@@ -248,14 +257,9 @@ func echoService(impl api.EchoServiceServer) ServerOption {
 	return RegisterService(&api.EchoService_ServiceDesc, impl)
 }
 
-// serverOptions builds a ServerOptions with every option applied, and the
-// channel that stands in for the accepted connection.
+// serverOptions builds a ServerOptions with every option applied.
 func serverOptions(opts ...ServerOption) ServerOptions {
-	so := DefaultServerOptions()
-	for _, v := range opts {
-		v(&so)
-	}
-	return so
+	return DefaultServerOptions(opts...)
 }
 
 // newStreamUnderTest builds a clientStream over a sender, with a cancellable
@@ -317,36 +321,46 @@ func (a *answeringSender) Close() error {
 	return nil
 }
 
+// sent returns the frames the client wrote.
 func (a *answeringSender) sent() [][]byte {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([][]byte{}, a.frames...)
 }
 
+// closeCount is how many times Close ran.
 func (a *answeringSender) closeCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.closes
 }
 
-// newClientOnSender builds a client whose connection is an answeringSender,
-// with the respond hook installed before the client is handed out.
+// newClientOnSender builds a client whose connection is an answeringSender, with
+// the respond hook installed before the client is handed out.
 func newClientOnSender(t *testing.T, respond func(*clientStream, *api.CallOptions, []byte) error, opts ...Option) (*client, *answeringSender) {
 	t.Helper()
 	o := DefaultOptions()
 	for _, v := range opts {
 		v(&o)
 	}
+	o.registeredCodecs = append(o.registeredCodecs, o.generateDefaultCodec())
 	a := &answeringSender{respond: respond}
 	c := &client{
 		Options: o,
 		streams: make(map[uint32]*clientStream),
-		Codec:   o.newCodec(),
 	}
 	c.SendCloser = a
 	a.c = c
 	t.Cleanup(func() { _ = c.Close() })
 	return c, a
+}
+
+// newTestSender builds the sender a handler writes replies through, carrying the
+// built-in registry entry that DialContext and DefaultServerOptions append.
+func newTestSender(f SendCloser) *sender {
+	o := DefaultOptions()
+	o.registeredCodecs = append(o.registeredCodecs, o.generateDefaultCodec())
+	return &sender{Options: o, Sender: f}
 }
 
 // replyOnSlot is the respond hook most tests want: it fills the stream's receive
@@ -379,7 +393,12 @@ func replyEcho(t *testing.T, code codes.Code, desc string) func(*clientStream, *
 	}
 }
 
-var _ grpc.ClientStream = (*clientStream)(nil)
+var (
+	_ grpc.ClientStream = (*clientStream)(nil)
+	_ SendCloser        = (*fakeSender)(nil)
+	_ Channel           = (*fakeChannel)(nil)
+	_ encoding.Codec    = fixedCodec{}
+)
 
 // joinPairs renders a flat metadata slice so a test can compare it in one
 // expression.

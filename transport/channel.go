@@ -64,8 +64,8 @@ func putmbuf(p []byte) {
 
 // channel owns one net.Conn: it frames outbound messages, reads inbound frames,
 // and batches writes when bufsize is non-zero. Options is embedded, so the
-// channel also carries ecodec, but nothing here uses it: marshalling belongs to
-// the client and the server handlers, not to the framing layer.
+// channel also carries the codec registry, but nothing here uses it: marshalling
+// belongs to the client and the server handlers, not to the framing layer.
 type channel struct {
 	Options
 	net.Conn

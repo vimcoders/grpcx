@@ -6,25 +6,29 @@ import (
 	"path"
 	"time"
 
+	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 
 	"github.com/vimcoders/grpcx/encoding"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 )
 
 // ServerOption configures a ServerOptions.
 type ServerOption func(c *ServerOptions)
 
 // ServerOptions holds the options for a grpcx server: the registered service
-// descriptor and implementation, the unary interceptor, the transport Options
-// shared with the client side, and the Codec that encodes replies and decodes
-// requests.
+// descriptor and implementation, the unary interceptor and the transport
+// Options shared with the client side, including the codec registry that
+// encodes replies and decodes requests.
 //
-// Codec is derived state, not an independent setting: WithServerBufSize rebuilds
-// it through Options.newCodec on every call, picking emptyCodec when batching is
-// on and defaultCodec when it is off. WithServerCodec leans on the same helper
-// after writing ecodec, so option order does not matter.
+// The registry holds the entries WithServerCodec appended plus the built-in one
+// DefaultServerOptions appends last, so the built-in entry's shape is settled by
+// the final batching threshold: emptyCodec when batching is on, defaultCodec
+// when it is off. A handler resolves its codec from the request header's
+// content-subtype, so a call that names an entry the server does not have fails
+// rather than decoding with another wire format.
 //
 // ServerOptions also implements Handler, which is what serves each accepted
 // connection. The built-in handler answers unary methods only, so there is no
@@ -34,24 +38,27 @@ type ServerOptions struct {
 	desc     *grpc.ServiceDesc
 	imp      any
 	unaryInt grpc.UnaryServerInterceptor
-	Codec
 }
 
 // DefaultServerOptions returns a fresh ServerOptions for every call: the
-// standard transport options, a pass-through unary interceptor, an empty
-// service descriptor and the Codec Options.newCodec derives from the default
-// ecodec. It is a function rather than a package variable so each server owns
-// its own Codec.
-func DefaultServerOptions() ServerOptions {
-	opt := DefaultOptions()
-	return ServerOptions{
-		Options: opt,
+// standard transport options, a pass-through unary interceptor, an empty service
+// descriptor and a registry holding the built-in codec entry. opts run first and
+// the entry is appended last, so the batching threshold every option wrote is
+// already final when generateDefaultCodec picks its shape. It is a function
+// rather than a package variable so each server owns its own registry.
+func DefaultServerOptions(opts ...ServerOption) ServerOptions {
+	st := ServerOptions{
+		Options: DefaultOptions(),
 		unaryInt: func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (reply any, err error) {
 			return handler(ctx, req)
 		},
-		desc:  &grpc.ServiceDesc{},
-		Codec: opt.newCodec(),
+		desc: &grpc.ServiceDesc{},
 	}
+	for _, v := range opts {
+		v(&st)
+	}
+	st.registeredCodecs = append(st.registeredCodecs, st.generateDefaultCodec())
+	return st
 }
 
 // UnaryServerInterceptor sets the interceptor that wraps every unary call,
@@ -76,21 +83,18 @@ func RegisterService(sd *grpc.ServiceDesc, ss any) ServerOption {
 	}
 }
 
-// WithServerCodec stores c in Options.ecodec and rebuilds the server Codec from
-// the resulting options, so the choice between defaultCodec and emptyCodec is
-// re-derived from the new ecodec and the current threshold. Option order does
-// not matter: whichever of the two options runs last leaves a Codec built from
-// the latest Options.
+// WithServerCodec registers c as another entry in the server's codec registry,
+// with the same unpooled wrapping WithCodec applies. The built-in entry keeps
+// its own name, so c only takes effect for a request whose header names
+// c.Name().
 //
-// The request header is decoded with the built-in codec of package encoding
-// whatever this option holds. The reply header is marshalled by the server
-// Codec, so under the default codec it goes out as protobuf while a custom
-// ecodec encodes it as that codec would.
+// The request header is decoded with the entry registered under encoding.Name,
+// never with c: the header is the frame that says which codec the body needs,
+// so it cannot itself depend on that answer. The reply header is marshalled by
+// the codec the matching request selected.
 func WithServerCodec(c encoding.Codec) ServerOption {
 	return func(so *ServerOptions) {
 		WithCodec(c)(&so.Options)
-		opt := so.Options
-		so.Codec = opt.newCodec()
 	}
 }
 
@@ -114,27 +118,25 @@ func WithServerWriteTimeout(d time.Duration) ServerOption {
 	}
 }
 
-// WithServerBufSize applies WithBufSize and then rebuilds the server Codec from
-// the resulting options: emptyCodec when the threshold is positive, defaultCodec
-// otherwise. Rebuilding on every call is what keeps the Codec in step with
-// whichever of WithServerBufSize and WithServerCodec ran last.
+// WithServerBufSize applies WithBufSize to the options the built-in codec entry
+// is derived from. The entry itself is appended by DefaultServerOptions after
+// every option has run, so this option only sets the threshold: emptyCodec when
+// it ends up positive, defaultCodec otherwise.
 //
 // With batching on, emptyCodec keeps every reply — including the reply header and
 // a proto.Message body — out of the frame pool, so sender.send can free its
 // buffers when it returns without recycling bytes that are still queued for the
 // flush. With batching off, defaultCodec puts proto messages in pool buffers.
 //
-// WithBufSize stores n as given, so a non-positive n writes a non-positive
-// threshold and turns batching off; the Codec rebuilt here is then
-// defaultCodec, which puts the pool back in use for proto messages.
+// WithBufSize stores n as given, but a negative n is dropped before it runs, so
+// the threshold keeps whatever earlier options left, which is zero unless
+// another option set it.
 func WithServerBufSize(n int) ServerOption {
 	return func(so *ServerOptions) {
 		if n < 0 {
 			return
 		}
 		WithBufSize(n)(&so.Options)
-		opt := so.Options
-		so.Codec = opt.newCodec()
 	}
 }
 
@@ -150,8 +152,9 @@ func WithServerTimeout(d time.Duration) ServerOption {
 
 // Handle serves the connection until it breaks: it wraps the connection in a
 // channel and dispatches one call at a time through interceptor. The channel is
-// built from bufsize, readTimeout and writeTimeout only; the server Codec is
-// passed to the handlers by interceptor, not to the channel.
+// built from bufsize, readTimeout and writeTimeout only; the codec registry
+// stays with the options, and interceptor resolves each call's codec from the
+// request header before handing it to the handler.
 //
 // One call at a time is by design: the wire is a single length-prefixed frame
 // stream per connection, so reads cannot run in parallel without risking a
@@ -176,35 +179,49 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 
 // interceptor reads one request header, resolves the target method from it, and
 // dispatches to the matching unary handler, handing it the same channel for the
-// request payload and the reply. The handler gets the server Codec and only the
-// timeout out of Options: defaultMethodHandler no longer embeds Options, so the
-// other settings stay on the channel.
+// request payload and the reply. The header is decoded with the entry registered
+// under encoding.Name; the body codec is resolved later, from the header's
+// content-subtype, by the handler that reads the payload.
 //
 // Anything that does not resolve to a registered unary method — an unknown
 // name, or a stream method, which grpcx does not serve — is answered with
 // codes.Unimplemented. The lookup walks the method table and compares with
 // path.Join each entry, so it is linear per request.
 func (so *ServerOptions) interceptor(ctx context.Context, ch Channel) error {
-	options, err := decodeCallOptions(ch)
+	codec, err := so.GetCodec(encoding.Name)
 	if err != nil {
 		return err
 	}
+	opt, err := decodeCallOptions(ch, codec)
+	if err != nil {
+		return err
+	}
+	s := sender{Options: so.Options, Sender: ch}
+	info := &CallOptions{Code: uint32(codes.OK), StreamID: opt.StreamID, Encoding: opt.Encoding}
 	for _, v := range so.desc.Methods {
-		if options.FullMethodName != path.Join("/", so.desc.ServiceName, v.MethodName) {
+		if opt.FullMethodName != path.Join("/", so.desc.ServiceName, v.MethodName) {
 			continue
 		}
-		s := &defaultMethodHandler{
-			Sender:   ch,
-			Codec:    so.Codec,
-			timeout:  so.timeout,
+		d := &defaultMethodHandler{
+			Options:  so.Options,
 			imp:      so.imp,
 			unaryInt: so.unaryInt,
 			Handler:  v.Handler,
 		}
-		return s.Handle(ctx, ch, WithCallOptions(options))
+		reply, err := d.Handle(ctx, ch, WithCallOptions(opt))
+		if err != nil {
+			info.Code, info.Desc = uint32(status.Code(err)), status.Convert(err).Message()
+			return s.send(&api.Empty{}, info)
+		}
+		return s.send(reply, info)
 	}
-	e := empty{Codec: so.Codec, Sender: ch}
-	return e.Handle(ctx, ch, WithCallOptions(options))
+	p, err := ch.Recv()
+	if err != nil {
+		return err
+	}
+	defer p.Free()
+	info.Code, info.Desc = uint32(codes.Unimplemented), opt.FullMethodName
+	return s.send(&api.Empty{}, info)
 }
 
 // RegisterService records the service description and implementation the

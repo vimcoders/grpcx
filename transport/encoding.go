@@ -1,7 +1,10 @@
 package transport
 
 import (
+	"strings"
+
 	"github.com/vimcoders/grpcx/encoding"
+	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -18,19 +21,25 @@ func (e emptyBuffer) ReadOnlyData() []byte {
 	return e
 }
 
-// defaultCodec is the Codec installed while batching is off. It splits on the
-// type of the value in both directions: a proto.Message is marshalled into a
-// pool buffer and decoded with proto.Unmarshal, while every other value is
-// delegated to ecodec. The split means a Buffer returned by Marshal is not
-// always pooled, and Free is only meaningful on the proto branch.
+// defaultCodec is the built-in Codec registered while batching is off. It
+// handles proto.Message only: the message is marshalled into a pool buffer and
+// decoded with proto.Unmarshal, so Free is meaningful on every buffer it hands
+// out. Any other value is refused with Unimplemented in both directions rather
+// than encoded: a transport that wants another wire format registers a codec for
+// it, and that entry is wrapped in emptyCodec.
 type defaultCodec struct {
-	ecodec encoding.Codec
+}
+
+// Name implements Codec. The name is the built-in content-subtype, which is the
+// key the registry holds this entry under.
+func (c *defaultCodec) Name() string {
+	return encoding.Name
 }
 
 // Marshal implements Codec. For a proto.Message it sizes the buffer with
 // proto.Size and calls MarshalAppend with UseCachedSize; the returned slice is
-// discarded and the pooled buffer is returned with its original length. For
-// every other type it delegates to defaultMarshal.
+// discarded and the pooled buffer is returned with its original length. Every
+// other type is refused with Unimplemented.
 func (c defaultCodec) Marshal(v any) (Buffer, error) {
 	switch vv := v.(type) {
 	case proto.Message:
@@ -43,51 +52,78 @@ func (c defaultCodec) Marshal(v any) (Buffer, error) {
 		}
 		return p, nil
 	default:
-		return c.defaultMarshal(v)
+		return nil, status.Unimplemented.Err()
 	}
 }
 
-// defaultMarshal delegates to ecodec. The concrete result type is emptyBuffer,
-// so the bytes are not returned to the pool by Free. A marshal error still
-// carries the (nil) emptyBuffer as its value, so the result is a non-nil Buffer
-// interface; the proto branch above returns a literal nil instead.
-func (c defaultCodec) defaultMarshal(v any) (emptyBuffer, error) {
-	return c.ecodec.Marshal(v)
-}
-
-// Unmarshal implements Codec symmetrically with Marshal: proto.Message values
-// are decoded by protobuf, and every other value is handed to ecodec. The buffer
-// is read, never freed.
+// Unmarshal implements Codec symmetrically with Marshal: a proto.Message is
+// decoded by protobuf, and every other value is refused with Unimplemented. The
+// buffer is read, never freed.
 func (c defaultCodec) Unmarshal(b Buffer, v any) error {
 	if vv, ok := v.(proto.Message); ok {
 		return proto.Unmarshal(b.ReadOnlyData(), vv)
 	}
-	return c.ecodec.Unmarshal(b.ReadOnlyData(), v)
+	return status.Unimplemented.Err()
 }
 
 // emptyCodec adapts any encoding.Codec to Codec without special-casing proto.
-// Every value, proto.Message included, goes through ecodec, and the result is
-// always an emptyBuffer. Options.newCodec installs it while batching is on, so a
-// frame queued in the pending batch is never handed back to the pool before the
-// flush has written it.
+// Every value, proto.Message included, goes through the embedded codec, and the
+// result is always an emptyBuffer. Two entries use it: the built-in one
+// generateDefaultCodec builds while batching is on, and every codec a caller
+// registers. Either way a frame queued in the pending batch can never be handed
+// back to the pool before the flush has written it.
 type emptyCodec struct {
-	ecodec encoding.Codec
+	encoding.Codec
 }
 
-// Marshal implements Codec by delegating to defaultMarshal.
+// Name implements Codec: it is the embedded codec's name, which is the
+// content-subtype this entry is looked up by.
+func (c emptyCodec) Name() string {
+	return c.Codec.Name()
+}
+
+// Marshal implements Codec by handing the value to the embedded codec.
 func (c emptyCodec) Marshal(v any) (Buffer, error) {
-	return c.defaultMarshal(v)
+	return c.marshal(v)
 }
 
-// defaultMarshal delegates to ecodec and returns the bytes as an emptyBuffer.
-// As with defaultCodec, an error result still carries a non-nil Buffer
-// interface holding a nil emptyBuffer.
-func (c emptyCodec) defaultMarshal(v any) (emptyBuffer, error) {
-	return c.ecodec.Marshal(v)
+// marshal calls the embedded codec and returns its bytes as an emptyBuffer, so
+// they are never handed back to the frame pool. On error the bytes are nil but the
+// result is still a non-nil interface, because the concrete type emptyBuffer is
+// what makes it non-nil.
+func (c emptyCodec) marshal(v any) (emptyBuffer, error) {
+	return c.Codec.Marshal(v)
 }
 
-// Unmarshal implements Codec: it hands the buffer's bytes to ecodec and leaves
-// the buffer's ownership with the caller.
+// Unmarshal implements Codec: it hands the buffer's bytes to the embedded codec
+// and leaves the buffer's ownership with the caller.
 func (c emptyCodec) Unmarshal(b Buffer, v any) error {
-	return c.ecodec.Unmarshal(b.ReadOnlyData(), v)
+	return c.Codec.Unmarshal(b.ReadOnlyData(), v)
+}
+
+// registeredCodecs is the process-wide registry. Nothing in the transport reads
+// it: a client and a server resolve codecs through Options.GetCodec, which owns
+// its own slice. It exists for callers that want to publish a codec once for the
+// whole process.
+var registeredCodecs = make(map[string]Codec)
+
+// RegisterCodec publishes codec in the process-wide registry, keyed by its
+// lowercased Name(). A later registration under the same name replaces the
+// earlier one.
+//
+// The map is written without synchronization, so registrations have to happen
+// before any goroutine can call GetCodec: register at initialization, not while
+// calls are in flight. A nil codec panics here, because the key comes from
+// Name().
+func RegisterCodec(codec Codec) {
+	contentSubtype := strings.ToLower(codec.Name())
+	registeredCodecs[contentSubtype] = codec
+}
+
+// GetCodec gets a registered Codec by content-subtype, or nil if no Codec is
+// registered for the content-subtype. The lookup is exact: the map holds
+// lowercased keys, so the content-subtype is expected to be lowercase.
+func GetCodec(contentSubtype string) Codec {
+	c, _ := registeredCodecs[contentSubtype]
+	return c
 }

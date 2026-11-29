@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -42,13 +43,19 @@ func TestNewServerWiresHandlerAndRegistrar(t *testing.T) {
 	}
 }
 
-// TestNewServerRegistersTheService covers the promoted RegisterService: the
-// descriptor lands on the options the handler serves from.
+// TestNewServerRegistersTheService covers the promoted RegisterService and the
+// codec registry the options carry: the descriptor lands on the options the
+// handler serves from, and the built-in content-subtype resolves to a codec that
+// can marshal a message.
 func TestNewServerRegistersTheService(t *testing.T) {
 	s := NewServer()
 	s.RegisterService(&api.EchoService_ServiceDesc, &echoImpl{})
 	so := s.Handler.(*transport.ServerOptions)
-	buf, err := so.Marshal(&api.EchoResponse{Message: "hi"})
+	codec, err := so.GetCodec(encoding.Name)
+	if err != nil {
+		t.Fatalf("GetCodec(%q): %v", encoding.Name, err)
+	}
+	buf, err := codec.Marshal(&api.EchoResponse{Message: "hi"})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}

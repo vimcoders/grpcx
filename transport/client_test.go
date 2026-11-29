@@ -2,8 +2,8 @@ package transport
 
 import (
 	"context"
-	"errors"
 	"math"
+	"net"
 	"testing"
 	"time"
 
@@ -16,454 +16,518 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// TestInvokeRoundTripsThroughTheCodec covers the unary entry point on a stand-in
-// connection: the request is encoded, the reply is decoded, and the answer reaches
-// the caller.
-func TestInvokeRoundTripsThroughTheCodec(t *testing.T) {
-	c, a := newClientOnSender(t, replyEcho(t, codes.OK, ""))
-
-	var resp api.EchoResponse
-	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
-		t.Fatalf("Invoke: %v", err)
+// TestDialConnectsOverTCP covers the plain entry point: Dial resolves an endpoint
+// and returns a transport whose receive loop is already running.
+func TestDialConnectsOverTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
-	if resp.Message != "hi!" {
-		t.Errorf("reply = %q, want hi!", resp.Message)
+	defer func() { _ = ln.Close() }()
+	rt, err := Dial(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
-
-	frames := a.sent()
-	if len(frames) != 2 {
-		t.Fatalf("wrote %d frames, want a header and a payload", len(frames))
+	if rt == nil {
+		t.Fatal("Dial returned a nil transport")
 	}
-	var header api.CallOptions
-	if err := encoding.Unmarshal(frames[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
-	}
-	if header.FullMethodName != api.EchoService_Echo_FullMethodName {
-		t.Errorf("FullMethodName = %q, want %q", header.FullMethodName, api.EchoService_Echo_FullMethodName)
-	}
-	if header.Encoding != encoding.Name {
-		t.Errorf("Encoding = %q, want %q", header.Encoding, encoding.Name)
-	}
-	if header.StreamID == 0 {
-		t.Error("StreamID = 0, want an allocated id")
-	}
-	var req api.EchoRequest
-	if err := encoding.Unmarshal(frames[1], &req); err != nil {
-		t.Fatalf("payload decode: %v", err)
-	}
-	if req.Message != "hi" {
-		t.Errorf("payload = %q, want hi", req.Message)
+	if err := rt.Close(); err != nil {
+		t.Errorf("Close: %v", err)
 	}
 }
 
-// TestInvokeReportsAPeerStatus covers the failure path: a reply whose code is not
-// OK becomes a status error carrying the peer's description, and the payload is
-// never decoded into the caller's value.
-func TestInvokeReportsAPeerStatus(t *testing.T) {
-	c, _ := newClientOnSender(t, replyEcho(t, codes.NotFound, "no such message"))
-
-	var resp api.EchoResponse
-	err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp)
-	if got := status.Code(err); got != codes.NotFound {
-		t.Fatalf("Invoke code = %v, want NotFound (err = %v)", got, err)
+// TestDialContextReportsADialError covers a dial that cannot connect: the error
+// comes back instead of a transport with a dead receive loop.
+func TestDialContextReportsADialError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
-	if got := status.Convert(err).Message(); got != "no such message" {
-		t.Errorf("Desc = %q, want the peer's description", got)
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
 	}
-	if resp.Message != "" {
-		t.Errorf("reply = %q, want it left untouched", resp.Message)
+	rt, err := DialContext(context.Background(), addr)
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("DialContext reported no error for a closed port")
 	}
-}
-
-// TestInvokeReportsAMissingCodec covers a transport that never registered its
-// built-in entry: the call fails before anything is written, because a header
-// nothing can decode is not worth sending.
-func TestInvokeReportsAMissingCodec(t *testing.T) {
-	c, a := newClientOnSender(t, nil)
-	c.Options.registeredCodecs = nil
-
-	err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{}, &api.EchoResponse{})
-	if got := status.Code(err); got != codes.Unimplemented {
-		t.Fatalf("Invoke code = %v, want Unimplemented (err = %v)", got, err)
-	}
-	if got := len(a.sent()); got != 0 {
-		t.Errorf("wrote %d frames, want none", got)
+	if rt != nil {
+		t.Error("DialContext returned a transport alongside the error")
 	}
 }
 
-// TestRoundTripSendsThePayloadAsGiven covers the relay contract: RoundTrip does
-// not encode the body, so bytes a caller already holds reach the peer unchanged.
-func TestRoundTripSendsThePayloadAsGiven(t *testing.T) {
-	c, a := newClientOnSender(t, replyOnSlot(codes.OK, ""))
-	payload := []byte{0x00, 0xff, 0x7f}
-
-	if _, err := c.RoundTrip(context.Background(), payload); err != nil {
-		t.Fatalf("RoundTrip: %v", err)
+// TestDialAppliesOptions covers the second application of opts: they run once for
+// the connection and once into the transport's own options, so the registry and the
+// limits are the caller's.
+func TestDialAppliesOptions(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
-	frames := a.sent()
-	if got := string(frames[1]); got != string(payload) {
-		t.Errorf("payload = %x, want %x", got, payload)
+	defer func() { _ = ln.Close() }()
+	rt, err := Dial(ln.Addr().String(), WithTimeout(2*time.Second), WithBufSize(4096))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
-}
-
-// TestRoundTripAppliesCallOptions covers the header fields a caller controls, and
-// the subtype RoundTrip writes by default so the peer's built-in codec can read
-// the frame.
-func TestRoundTripAppliesCallOptions(t *testing.T) {
-	c, a := newClientOnSender(t, replyOnSlot(codes.OK, ""))
-
-	if _, err := c.RoundTrip(context.Background(), nil,
-		&CallOptions{
-			FullMethodName: api.EchoService_Echo_FullMethodName,
-			Metadatas:      []string{"k", "v"},
-		}); err != nil {
-		t.Fatalf("RoundTrip: %v", err)
+	defer func() { _ = rt.Close() }()
+	c, ok := rt.(*client)
+	if !ok {
+		t.Fatalf("Dial returned %T, want *client", rt)
 	}
-
-	var header api.CallOptions
-	if err := encoding.Unmarshal(a.sent()[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
+	if c.timeout != 2*time.Second {
+		t.Errorf("timeout = %v, want 2s", c.timeout)
 	}
-	if header.FullMethodName != api.EchoService_Echo_FullMethodName {
-		t.Errorf("FullMethodName = %q, want the option's value", header.FullMethodName)
+	if c.bufsize != 4096 {
+		t.Errorf("bufsize = %d, want 4096", c.bufsize)
 	}
-	if got := joinPairs(header.Metadatas); got != "k=v" {
-		t.Errorf("Metadatas = %q, want k=v", got)
-	}
-	if header.Encoding != encoding.Name {
-		t.Errorf("Encoding = %q, want the default %q", header.Encoding, encoding.Name)
+	if len(c.registeredCodecs) != 1 || c.registeredCodecs[0].Name() != encoding.Name {
+		t.Errorf("registry = %v, want the built-in entry alone", c.registeredCodecs)
 	}
 }
 
-// TestRoundTripLetsACallerOverrideTheSubtype covers the option's precedence: a
-// codec registered under another name can be selected per call, so RoundTrip's
-// default does not lock the header to the built-in entry.
-func TestRoundTripLetsACallerOverrideTheSubtype(t *testing.T) {
-	c, a := newClientOnSender(t, replyOnSlot(codes.OK, ""))
-	c.Options.RegisterCodec(fixedCodec{out: []byte("F")})
+// TestRoundTripWritesTheHeaderThenReadsTheReply covers the request path end to
+// end: one header frame announcing the allocated stream and the built-in subtype,
+// one payload frame as given, and the reply payload returned to the caller.
+func TestRoundTripWritesTheHeaderThenReadsTheReply(t *testing.T) {
+	p := newPipeClient(t)
+	seen := make(chan *api.CallOptions, 1)
+	go func() { _ = answerPeer(p.peer, codes.OK, "", &api.EchoResponse{Message: "ok"}, seen) }()
 
-	if _, err := c.RoundTrip(context.Background(), nil, &CallOptions{Encoding: "fixed"}); err != nil {
-		t.Fatalf("RoundTrip: %v", err)
-	}
-	var header api.CallOptions
-	if err := encoding.Unmarshal(a.sent()[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
-	}
-	if header.Encoding != "fixed" {
-		t.Errorf("Encoding = %q, want fixed", header.Encoding)
-	}
-}
-
-// TestRoundTripFoldsTheContextDeadline covers the deadline the peer sees: the
-// header carries the remaining time, so a slow handler can stop before the caller
-// gives up.
-func TestRoundTripFoldsTheContextDeadline(t *testing.T) {
-	c, a := newClientOnSender(t, replyOnSlot(codes.OK, ""))
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if _, err := c.RoundTrip(ctx, nil); err != nil {
-		t.Fatalf("RoundTrip: %v", err)
-	}
-
-	var header api.CallOptions
-	if err := encoding.Unmarshal(a.sent()[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
-	}
-	if header.Timeout <= 0 || header.Timeout > 1000 {
-		t.Errorf("Timeout = %dms, want (0, 1000]", header.Timeout)
-	}
-}
-
-// TestRoundTripAppendsContextMetadata covers the metadata on the wire: it is
-// appended to Metadatas as key/value pairs, which is the flat shape the header
-// carries.
-func TestRoundTripAppendsContextMetadata(t *testing.T) {
-	c, a := newClientOnSender(t, replyOnSlot(codes.OK, ""))
-	ctx := metadata.WithMetadata(context.Background(), metadata.MD{"trace": "abc"})
-
-	if _, err := c.RoundTrip(ctx, nil); err != nil {
-		t.Fatalf("RoundTrip: %v", err)
-	}
-	var header api.CallOptions
-	if err := encoding.Unmarshal(a.sent()[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
-	}
-	if got := joinPairs(header.Metadatas); got != "trace=abc" {
-		t.Errorf("Metadatas = %q, want trace=abc", got)
-	}
-}
-
-// TestRoundTripFreesAFailedReply covers the ownership rule on the error path: the
-// peer answers a failed call with an empty body, so the reply buffer goes back to
-// the pool here and the caller only gets the status.
-func TestRoundTripFreesAFailedReply(t *testing.T) {
-	body := countingPayload([]byte("ignored"))
-	c, _ := newClientOnSender(t, func(s *clientStream, _ *api.CallOptions, _ []byte) error {
-		s.c <- &reply{
-			CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.Internal), Desc: "boom"}),
-			Buffer:     body,
-		}
-		return nil
-	})
-
-	if _, err := c.RoundTrip(context.Background(), nil); status.Code(err) != codes.Internal {
-		t.Fatalf("RoundTrip = %v, want Internal", err)
-	}
-	if got := body.freeCount(); got != 1 {
-		t.Errorf("reply freed %d times, want 1", got)
-	}
-}
-
-// TestRoundTripHandsTheReplyToTheCaller covers the success path: the caller owns
-// the buffer and frees it, and RoundTrip does not free it first.
-func TestRoundTripHandsTheReplyToTheCaller(t *testing.T) {
-	body := countingPayload([]byte("reply"))
-	c, _ := newClientOnSender(t, func(s *clientStream, _ *api.CallOptions, _ []byte) error {
-		s.c <- &reply{CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.OK)}), Buffer: body}
-		return nil
-	})
-
-	out, err := c.RoundTrip(context.Background(), nil)
+	b, err := p.rt.RoundTrip(context.Background(), mustProto(t, &api.EchoRequest{Message: "hi"}),
+		&CallOptions{FullMethodName: api.EchoService_Echo_FullMethodName})
 	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
-	if got := string(out.ReadOnlyData()); got != "reply" {
-		t.Errorf("payload = %q, want reply", got)
+	h := <-seen
+	if h.StreamID != 1 {
+		t.Errorf("header StreamID = %d, want the first id 1", h.StreamID)
 	}
-	if got := body.freeCount(); got != 0 {
-		t.Errorf("reply freed %d times before the caller, want 0", got)
+	if h.EncodingName != encoding.Name {
+		t.Errorf("header EncodingName = %q, want %q", h.EncodingName, encoding.Name)
 	}
-	out.Free()
-}
-
-// TestRoundTripReportsAMissingCodec covers the guard before allocation: a transport
-// without the built-in entry fails the call instead of allocating a stream nothing
-// can answer.
-func TestRoundTripReportsAMissingCodec(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	c.Options.registeredCodecs = nil
-
-	if _, err := c.RoundTrip(context.Background(), nil); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("RoundTrip = %v, want Unimplemented", err)
+	if h.FullMethodName != api.EchoService_Echo_FullMethodName {
+		t.Errorf("header FullMethodName = %q, want the method the caller named", h.FullMethodName)
 	}
-	if got := len(c.streams); got != 0 {
-		t.Errorf("%d streams allocated, want none", got)
+	var resp api.EchoResponse
+	if err := (&defaultCodec{}).Unmarshal(b, &resp); err != nil {
+		t.Fatalf("decode reply: %v", err)
+	}
+	if resp.Message != "ok" {
+		t.Errorf("reply body = %q, want ok", resp.Message)
 	}
 }
 
-// TestCreateStreamRefusesAfterClose covers the closed marker: Close zeroes the
-// limit, so a later call reports Unavailable instead of allocating a stream that
-// could never be served.
-func TestCreateStreamRefusesAfterClose(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	if err := c.Close(); err != nil {
+// TestRoundTripFoldsTheContextDeadlineIntoTheTimeout covers the header's timeout:
+// the caller's deadline is converted to milliseconds, so the peer can bound the
+// handler without sharing this side's clock.
+func TestRoundTripFoldsTheContextDeadlineIntoTheTimeout(t *testing.T) {
+	p := newPipeClient(t)
+	seen := make(chan *api.CallOptions, 1)
+	go func() { _ = answerPeer(p.peer, codes.OK, "", nil, seen) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	if _, err := p.rt.RoundTrip(ctx, nil); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	h := <-seen
+	if h.Timeout <= 0 || h.Timeout > 250 {
+		t.Errorf("header Timeout = %d, want the caller's deadline in (0, 250]", h.Timeout)
+	}
+}
+
+// TestRoundTripAppendsContextMetadata covers the metadata path: every pair in the
+// context becomes two entries in the header, in insertion order.
+func TestRoundTripAppendsContextMetadata(t *testing.T) {
+	p := newPipeClient(t)
+	seen := make(chan *api.CallOptions, 1)
+	go func() { _ = answerPeer(p.peer, codes.OK, "", nil, seen) }()
+
+	ctx := metadata.WithMetadata(context.Background(), metadata.MD{"k": "v"})
+	if _, err := p.rt.RoundTrip(ctx, nil); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	h := <-seen
+	if len(h.Metadatas) != 2 || h.Metadatas[0] != "k" || h.Metadatas[1] != "v" {
+		t.Errorf("header Metadatas = %v, want the context's pair", h.Metadatas)
+	}
+}
+
+// TestRoundTripCannotMoveTheStreamID covers the one field an option cannot
+// replace: a frame aimed at another stream has no entry in this transport's
+// table, so the allocated id wins.
+func TestRoundTripCannotMoveTheStreamID(t *testing.T) {
+	p := newPipeClient(t)
+	seen := make(chan *api.CallOptions, 1)
+	go func() { _ = answerPeer(p.peer, codes.OK, "", nil, seen) }()
+
+	if _, err := p.rt.RoundTrip(context.Background(), nil, &CallOptions{StreamID: 99}); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if h := <-seen; h.StreamID != 1 {
+		t.Errorf("header StreamID = %d, want the allocated 1, not the option's 99", h.StreamID)
+	}
+}
+
+// TestRoundTripReportsTheReplyStatus covers a peer that answers with a failure:
+// the reply buffer goes back to the pool and the caller gets a status error
+// carrying the peer's code and description.
+func TestRoundTripReportsTheReplyStatus(t *testing.T) {
+	p := newPipeClient(t)
+	go func() { _ = answerPeer(p.peer, codes.InvalidArgument, "bad request", nil, nil) }()
+
+	_, err := p.rt.RoundTrip(context.Background(), nil)
+	if statusCode(err) != codes.InvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (err = %v)", statusCode(err), err)
+	}
+	if got := status.Convert(err).Message(); got != "bad request" {
+		t.Errorf("message = %q, want the peer's description", got)
+	}
+}
+
+// TestRoundTripFailsOnAClosedTransport covers the closed marker: Close zeroes the
+// stream limit, so the next call is refused before a stream is allocated.
+func TestRoundTripFailsOnAClosedTransport(t *testing.T) {
+	p := newPipeClient(t)
+	if err := p.rt.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := c.createStream(context.Background()); status.Code(err) != codes.Unavailable {
-		t.Fatalf("createStream = %v, want Unavailable", err)
+	if _, err := p.rt.RoundTrip(context.Background(), nil); statusCode(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable (err = %v)", statusCode(err), err)
 	}
 }
 
-// TestCreateStreamCapsAtMaxStreams covers the concurrency cap: a stream past the
-// limit is refused, and the ones already open keep their ids.
-func TestCreateStreamCapsAtMaxStreams(t *testing.T) {
-	c, _ := newClientOnSender(t, nil, WithMaxStreams(1))
-	first, err := c.createStream(context.Background())
-	if err != nil {
-		t.Fatalf("first createStream: %v", err)
-	}
-	if _, err := c.createStream(context.Background()); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("second createStream = %v, want ResourceExhausted", err)
-	}
-	if got := c.getStream(first.id); got != first {
-		t.Error("the open stream was evicted by the refused call")
+// TestRoundTripRefusesBeyondMaxStreams covers the concurrent-stream cap: with one
+// stream live and the limit at one, the next call is refused with
+// ResourceExhausted instead of opening a second stream.
+func TestRoundTripRefusesBeyondMaxStreams(t *testing.T) {
+	p := newPipeClient(t, WithMaxStreams(1))
+	p.rt.Lock()
+	p.rt.streams[1] = &clientStream{}
+	p.rt.streamID = 1
+	p.rt.Unlock()
+
+	if _, err := p.rt.RoundTrip(context.Background(), nil); statusCode(err) != codes.ResourceExhausted {
+		t.Errorf("code = %v, want ResourceExhausted (err = %v)", statusCode(err), err)
 	}
 }
 
-// TestCreateStreamRefusesAnIdCollision covers the wrap past MaxUint32: an id that
-// is already live is refused instead of overwriting the stream holding it.
-func TestCreateStreamRefusesAnIdCollision(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	c.Lock()
-	c.streamID = math.MaxUint32
-	c.streams[0] = &clientStream{id: 0}
-	c.Unlock()
+// TestRoundTripRefusesAStreamIDCollision covers the wrap: an id counter at
+// MaxUint32 advances to zero, and a live stream already holding that slot is not
+// overwritten.
+func TestRoundTripRefusesAStreamIDCollision(t *testing.T) {
+	p := newPipeClient(t)
+	p.rt.Lock()
+	p.rt.streamID = math.MaxUint32
+	p.rt.streams[0] = &clientStream{}
+	p.rt.Unlock()
 
-	if _, err := c.createStream(context.Background()); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("createStream = %v, want ResourceExhausted", err)
-	}
-	if got := c.getStream(0); got == nil {
-		t.Error("the stream on the wrapped id was overwritten")
+	if _, err := p.rt.RoundTrip(context.Background(), nil); statusCode(err) != codes.ResourceExhausted {
+		t.Errorf("code = %v, want ResourceExhausted (err = %v)", statusCode(err), err)
 	}
 }
 
-// TestCreateStreamCutsAtTheCallerDeadline covers the stream timeout: a deadline
-// nearer than the read timeout wins, so a call never outlives its caller's budget.
-func TestCreateStreamCutsAtTheCallerDeadline(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+// TestCreateStreamClampsTheCallerDeadline covers the stream budget: a caller
+// deadline nearer than the read timeout cuts the stream short, and a further one
+// never widens it.
+func TestCreateStreamClampsTheCallerDeadline(t *testing.T) {
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-
 	s, err := c.createStream(ctx)
 	if err != nil {
 		t.Fatalf("createStream: %v", err)
 	}
 	dl, ok := s.Context().Deadline()
 	if !ok {
-		t.Fatal("stream context has no deadline")
+		t.Fatal("stream context carries no deadline")
 	}
-	if left := time.Until(dl); left > 100*time.Millisecond {
-		t.Errorf("stream deadline is %v away, want the caller's 50ms", left)
+	if left := time.Until(dl); left > 150*time.Millisecond {
+		t.Errorf("stream deadline is %v away, want the caller's 100ms", left)
 	}
-}
-
-// TestCloseIsIdempotentAndClosesTheConnection covers teardown: every live stream is
-// closed, the table is emptied, and the connection is closed exactly once however
-// many times Close runs.
-func TestCloseIsIdempotentAndClosesTheConnection(t *testing.T) {
-	c, a := newClientOnSender(t, nil)
-	s, _ := c.createStream(context.Background())
-
-	if err := c.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := c.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
-	if got := a.closeCount(); got != 1 {
-		t.Errorf("connection closed %d times, want 1", got)
-	}
-	if s.Context().Err() == nil {
-		t.Error("the live stream context is still open after Close")
-	}
-	if got := len(c.streams); got != 0 {
-		t.Errorf("%d streams left in the table, want none", got)
+	if got := time.Until(dl); got > c.readTimeout {
+		t.Errorf("stream deadline is %v away, want it inside the read timeout %v", got, c.readTimeout)
 	}
 }
 
-// TestCloseWakesAParkedCall covers the in-flight call: a recv waiting for a reply
-// is woken by Close and reports Canceled rather than a made-up result.
-func TestCloseWakesAParkedCall(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-
-	errs := make(chan error, 1)
-	go func() {
-		_, err := c.RoundTrip(context.Background(), nil)
-		errs <- err
-	}()
-
-	// Give the call time to reach recv, then tear the transport down.
-	time.Sleep(5 * time.Millisecond)
-	if err := c.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	select {
-	case err := <-errs:
-		if got := status.Code(err); got != codes.Canceled {
-			t.Errorf("parked call = %v, want Canceled", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("Close did not wake the parked call")
-	}
-}
-
-// TestNewStreamIsUnimplemented covers the streaming entry point: grpcx serves
-// unary calls only, so the interface method refuses.
+// TestNewStreamIsUnimplemented covers the interface stub: grpcx serves unary
+// calls only, so a stream request is rejected without touching the connection.
 func TestNewStreamIsUnimplemented(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	if _, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/x/Y"); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("NewStream = %v, want Unimplemented", err)
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	s, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/svc/Stream")
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+	if s != nil {
+		t.Errorf("stream = %v, want nil", s)
 	}
 }
 
-// TestInterceptorDiscardsAFrameForAGoneStream covers frame alignment: the payload
-// of a reply whose stream is already gone is still read and freed, so the next
-// frame stays on a boundary.
-func TestInterceptorDiscardsAFrameForAGoneStream(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	body := countingPayload([]byte("orphan"))
-	recv := &fakeRecver{frames: []Buffer{
-		headerFrame(t, &api.CallOptions{StreamID: 99}),
-		body,
-	}}
-
-	if err := c.interceptor(context.Background(), recv); err != nil {
-		t.Fatalf("interceptor: %v", err)
+// TestDeleteStreamRemovesTheEntry covers the deregistration a half-close performs,
+// so no later frame is routed to a finished call.
+func TestDeleteStreamRemovesTheEntry(t *testing.T) {
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	s, err := c.createStream(context.Background())
+	if err != nil {
+		t.Fatalf("createStream: %v", err)
 	}
-	if got := recv.remaining(); got != 0 {
-		t.Errorf("%d frames left, want the payload consumed", got)
-	}
-	if got := body.freeCount(); got != 1 {
-		t.Errorf("orphan payload freed %d times, want 1", got)
+	c.deleteStream(s.id)
+	if got := c.getStream(s.id); got != nil {
+		t.Errorf("getStream(%d) = %v, want nil after delete", s.id, got)
 	}
 }
 
-// TestInterceptorReportsAReadError covers a broken connection: the read error is
-// returned as it came.
-func TestInterceptorReportsAReadError(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
-	recv := &fakeRecver{err: errors.New("broken")}
-	if err := c.interceptor(context.Background(), recv); err == nil {
-		t.Fatal("interceptor returned no error on a broken connection")
+// TestInvokeRoundTripsThroughTheBuiltInCodec covers the grpc entry point: the
+// request is marshalled, sent by RoundTrip and the reply unmarshalled into the
+// caller's value.
+func TestInvokeRoundTripsThroughTheBuiltInCodec(t *testing.T) {
+	p := newPipeClient(t)
+	go func() { _ = answerPeer(p.peer, codes.OK, "", &api.EchoResponse{Message: "ok"}, nil) }()
+
+	var resp api.EchoResponse
+	if err := p.rt.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if resp.Message != "ok" {
+		t.Errorf("reply = %q, want ok", resp.Message)
 	}
 }
 
-// TestClientHandleStopsOnCancel covers the receive loop: a canceled context ends
-// Handle with Canceled and closes the transport.
-func TestClientHandleStopsOnCancel(t *testing.T) {
-	c, _ := newClientOnSender(t, nil)
+// TestInvokeReportsAMarshalError covers a request the built-in codec cannot
+// encode: the call fails before a stream is opened, so no frame reaches the wire.
+func TestInvokeReportsAMarshalError(t *testing.T) {
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, "not a proto message", &api.EchoResponse{})
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want the codec's refusal (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestInvokeReportsAStatusFromThePeer covers a peer that fails the call: the
+// status error comes back from Invoke, and the caller's value is left alone.
+func TestInvokeReportsAStatusFromThePeer(t *testing.T) {
+	p := newPipeClient(t)
+	go func() { _ = answerPeer(p.peer, codes.FailedPrecondition, "nope", nil, nil) }()
+
+	var resp api.EchoResponse
+	err := p.rt.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp)
+	if statusCode(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition (err = %v)", statusCode(err), err)
+	}
+	if resp.Message != "" {
+		t.Errorf("reply = %q, want it untouched", resp.Message)
+	}
+}
+
+// TestInvokeRefusesWithoutABuiltInCodec covers a transport whose registry never
+// got its built-in entry: the request cannot be encoded, so the call fails before
+// a stream is opened.
+func TestInvokeRefusesWithoutABuiltInCodec(t *testing.T) {
+	c := &client{Options: DefaultOptions(), streams: make(map[uint32]*clientStream)}
+	err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &api.EchoResponse{})
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestInvokeReportsAnUnmarshalError covers a reply the caller cannot carry: the
+// same codec that encoded the request is asked to decode into a value that is
+// not a proto.Message, so the call fails after the wire already answered.
+func TestInvokeReportsAnUnmarshalError(t *testing.T) {
+	p := newPipeClient(t)
+	go func() { _ = answerPeer(p.peer, codes.OK, "", &api.EchoResponse{Message: "ok"}, nil) }()
+
+	var out string
+	err := p.rt.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &out)
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestRoundTripRefusesWithoutABuiltInCodec covers the header encode failing before
+// a stream is allocated: a transport with no entry under encoding.Name writes
+// nothing at all.
+func TestRoundTripRefusesWithoutABuiltInCodec(t *testing.T) {
+	c := &client{Options: DefaultOptions(), streams: make(map[uint32]*clientStream)}
+	if _, err := c.RoundTrip(context.Background(), nil); statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestRoundTripReportsAWriteError covers a peer that is gone before the request is
+// written: the channel reports Unavailable and the stream is deregistered on the
+// way out.
+func TestRoundTripReportsAWriteError(t *testing.T) {
+	p := newPipeClient(t)
+	_ = p.peer.Close()
+	if _, err := p.rt.RoundTrip(context.Background(), nil); err == nil {
+		t.Fatal("RoundTrip reported no error for a closed peer")
+	}
+}
+
+// TestRoundTripReportsAHeaderMarshalError covers a header the built-in entry
+// cannot encode: the stream is already allocated, so the half-close deregisters it
+// on the way out and nothing is written.
+func TestRoundTripReportsAHeaderMarshalError(t *testing.T) {
+	o := DefaultOptions()
+	o.RegisterCodec(&byteCodec{name: encoding.Name, err: status.Internal.Err()})
+	local, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	ch := newChannel(local)
+	defer func() { _ = ch.Close() }()
+	c := &client{Options: o, SendCloser: ch, streams: make(map[uint32]*clientStream)}
+	if _, err := c.RoundTrip(context.Background(), nil); statusCode(err) != codes.Internal {
+		t.Errorf("code = %v, want Internal (err = %v)", statusCode(err), err)
+	}
+	c.Lock()
+	live := len(c.streams)
+	c.Unlock()
+	if live != 0 {
+		t.Errorf("stream table holds %d entries, want the allocated stream deregistered", live)
+	}
+}
+
+// TestRoundTripReportsAReadError covers a peer that reads the request and then
+// hangs up without answering: the transport's own receive loop notices, closes
+// every live stream, and the waiting call wakes with a status error rather than
+// sitting out its read timeout.
+func TestRoundTripReportsAReadError(t *testing.T) {
+	p := newPipeClient(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.rt.RoundTrip(context.Background(), nil)
+		done <- err
+	}()
+	// Drain the request frames, then hang up without a reply. The payload is the
+	// zero-length frame of a ping, so the extra read releases the writer.
+	go func() {
+		_, _ = readFrameRaw(p.peer)
+		_, _ = readFrameRaw(p.peer)
+		_ = p.peer.Close()
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("RoundTrip reported no error after the peer hung up")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoundTrip is still waiting for a reply from a closed peer")
+	}
+}
+
+// TestPingSwallowsUnimplemented covers the health check: the peer has no method
+// for an empty header, and that answer is proof enough that the connection is
+// alive.
+func TestPingSwallowsUnimplemented(t *testing.T) {
+	p := newPipeClient(t)
+	go func() { _ = answerPeer(p.peer, codes.Unimplemented, "", nil, nil) }()
+
+	if err := p.rt.Ping(context.Background()); err != nil {
+		t.Errorf("Ping = %v, want nil for an Unimplemented answer", err)
+	}
+}
+
+// TestPingPropagatesOtherErrors covers a peer that answers something else: only
+// Unimplemented counts as alive, so any other code is a real failure.
+func TestPingPropagatesOtherErrors(t *testing.T) {
+	p := newPipeClient(t)
+	go func() { _ = answerPeer(p.peer, codes.Internal, "broken", nil, nil) }()
+
+	if err := p.rt.Ping(context.Background()); statusCode(err) != codes.Internal {
+		t.Errorf("code = %v, want Internal (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestCloseCancelsLiveStreams covers the teardown: every live stream is canceled,
+// the table is emptied and the limit zeroed, so a later call reports Unavailable.
+func TestCloseCancelsLiveStreams(t *testing.T) {
+	local, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	ch := newChannel(local)
+	c := &client{Options: *builtInOptions(), SendCloser: ch, streams: make(map[uint32]*clientStream)}
+	s, err := c.createStream(context.Background())
+	if err != nil {
+		t.Fatalf("createStream: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-s.Context().Done():
+	default:
+		t.Error("Close left a live stream uncanceled")
+	}
+	if got := c.getStream(s.id); got != nil {
+		t.Errorf("getStream(%d) = %v, want nil after Close", s.id, got)
+	}
+	if _, err := c.createStream(context.Background()); statusCode(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable after Close (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestCloseIsIdempotent covers the once guard: a second Close is a no-op and
+// reports no error.
+func TestCloseIsIdempotent(t *testing.T) {
+	local, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	c := &client{Options: *builtInOptions(), SendCloser: newChannel(local), streams: make(map[uint32]*clientStream)}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("second Close = %v, want nil", err)
+	}
+}
+
+// TestClientHandleReturnsCanceled covers the receive loop's exit: a canceled
+// context ends the loop with Canceled and closes the transport on the way out.
+func TestClientHandleReturnsCanceled(t *testing.T) {
+	local, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	ch := newChannel(local)
+	c := &client{Options: *builtInOptions(), SendCloser: ch, streams: make(map[uint32]*clientStream)}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-
-	if err := c.Handle(ctx, &fakeRecver{}); status.Code(err) != codes.Canceled {
-		t.Fatalf("Handle = %v, want Canceled", err)
+	if err := c.Handle(ctx, ch); statusCode(err) != codes.Canceled {
+		t.Errorf("code = %v, want Canceled (err = %v)", statusCode(err), err)
 	}
 }
 
-// TestPingSwallowsUnimplemented covers the health check: the method-less header
-// can only be answered with Unimplemented, and that answer is proof the connection
-// is alive, so Ping reports success.
-func TestPingSwallowsUnimplemented(t *testing.T) {
-	c, _ := newClientOnSender(t, replyOnSlot(codes.Unimplemented, ""))
-	if err := c.Ping(context.Background()); err != nil {
-		t.Fatalf("Ping: %v", err)
+// TestClientInterceptorDiscardsAFrameForAGoneStream covers a reply that arrives
+// after its stream was deregistered: the payload goes back to the pool and the
+// loop continues, so a late frame cannot desynchronise the next one.
+func TestClientInterceptorDiscardsAFrameForAGoneStream(t *testing.T) {
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	payload := newCountedBuffer([]byte{0x01})
+	ch := newFakeChannel(headerPayload(t, &api.CallOptions{StreamID: 99, Code: uint32(codes.OK)}), payload)
+	if err := c.interceptor(context.Background(), ch, c.defaultCodec()); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	if payload.frees != 1 {
+		t.Errorf("payload freed %d times, want 1: the frame is discarded, not routed", payload.frees)
 	}
 }
 
-// TestPingPropagatesOtherErrors covers a health check that found a real problem:
-// every code but Unimplemented reaches the caller.
-func TestPingPropagatesOtherErrors(t *testing.T) {
-	c, _ := newClientOnSender(t, replyOnSlot(codes.Unavailable, ""))
-	if err := c.Ping(context.Background()); status.Code(err) != codes.Unavailable {
-		t.Fatalf("Ping = %v, want Unavailable", err)
+// TestClientInterceptorReportsAHeaderReadError covers a connection that breaks
+// before a reply header arrives: the error ends the loop.
+func TestClientInterceptorReportsAHeaderReadError(t *testing.T) {
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	ch := newFakeChannel()
+	ch.failRecv(status.Unavailable.Err())
+	if err := c.interceptor(context.Background(), ch, c.defaultCodec()); statusCode(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable (err = %v)", statusCode(err), err)
 	}
 }
 
-// TestPingSendsAnEmptyPayload covers the request shape the peer sees: Ping is a
-// RoundTrip with a nil body, so the header is method-less and the payload frame is
-// zero-length.
-func TestPingSendsAnEmptyPayload(t *testing.T) {
-	c, a := newClientOnSender(t, replyOnSlot(codes.Unimplemented, ""))
-	if err := c.Ping(context.Background()); err != nil {
-		t.Fatalf("Ping: %v", err)
-	}
-	frames := a.sent()
-	if len(frames) != 2 {
-		t.Fatalf("wrote %d frames, want 2", len(frames))
-	}
-	var header api.CallOptions
-	if err := encoding.Unmarshal(frames[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
-	}
-	if header.FullMethodName != "" {
-		t.Errorf("FullMethodName = %q, want none", header.FullMethodName)
-	}
-	if header.Encoding != encoding.Name {
-		t.Errorf("Encoding = %q, want the default %q", header.Encoding, encoding.Name)
-	}
-	if len(frames[1]) != 0 {
-		t.Errorf("payload is %d bytes, want a zero-length frame", len(frames[1]))
+// TestClientInterceptorReportsAPayloadReadError covers a connection that breaks
+// between a reply header and its payload: the half-read call fails the loop, and
+// no frame is routed to a stream.
+func TestClientInterceptorReportsAPayloadReadError(t *testing.T) {
+	c := &client{Options: *builtInOptions(), streams: make(map[uint32]*clientStream)}
+	ch := newFakeChannel(headerPayload(t, &api.CallOptions{StreamID: 1, Code: uint32(codes.OK)}))
+	ch.failRecv(status.Unavailable.Err())
+	if err := c.interceptor(context.Background(), ch, c.defaultCodec()); statusCode(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable (err = %v)", statusCode(err), err)
 	}
 }

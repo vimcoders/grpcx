@@ -49,8 +49,11 @@ func (e defaultBuffer) ReadOnlyData() []byte {
 // largest size class; a frame above that is allocated fresh.
 var buffers = mem.DefaultBufferPool()
 
-// getmbuf returns a pooled buffer of at least size bytes. The pool rounds
-// the request up to its next size class, so the result can be longer.
+// getmbuf returns a buffer whose length is exactly size and whose capacity is
+// at least that much: the pool serves the request from a size class that holds
+// it and cuts the slice back to size, so only the spare capacity is rounded up.
+// A pooled buffer is reused from that class; one that misses the pool is
+// allocated with size as its length, so no caller ever reads past size.
 func getmbuf(size int) defaultBuffer {
 	// we can't use the standard New method on pool because we want to allocate
 	// based on size.

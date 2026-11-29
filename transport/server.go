@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"path"
@@ -44,7 +45,7 @@ type ServerOptions struct {
 // standard transport options, a pass-through unary interceptor, an empty service
 // descriptor and a registry holding the built-in codec entry. opts run first and
 // the entry is appended last, so the batching threshold every option wrote is
-// already final when generateDefaultCodec picks its shape. It is a function
+// already final when defaultCodec picks its shape. It is a function
 // rather than a package variable so each server owns its own registry.
 func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	st := ServerOptions{
@@ -57,7 +58,8 @@ func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	for _, v := range opts {
 		v(&st)
 	}
-	st.registeredCodecs = append(st.registeredCodecs, st.generateDefaultCodec())
+	codec := st.defaultCodec()
+	st.registeredCodecs = append(st.registeredCodecs, codec)
 	return st
 }
 
@@ -90,8 +92,10 @@ func RegisterService(sd *grpc.ServiceDesc, ss any) ServerOption {
 //
 // The request header is decoded with the entry registered under encoding.Name,
 // never with c: the header is the frame that says which codec the body needs,
-// so it cannot itself depend on that answer. The reply header is marshalled by
-// the codec the matching request selected.
+// so it cannot itself depend on that answer. The reply is written the other way
+// round: sender.send encodes the reply header with the entry registered under
+// encoding.Name and only the reply body with the subtype the request named, and
+// it copies that subtype into the reply header rather than rewriting it.
 func WithServerCodec(c encoding.Codec) ServerOption {
 	return func(so *ServerOptions) {
 		WithCodec(c)(&so.Options)
@@ -161,6 +165,10 @@ func WithServerTimeout(d time.Duration) ServerOption {
 // frame boundary. Concurrency comes from connections instead — the K8s Service
 // in front of the pods fans requests out across them.
 func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
+	// The request header codec is the built-in one, not a registry lookup: a
+	// header is always protobuf, and only the body it announces may use the
+	// subtype's entry, which defaultMethodHandler.Handle resolves later.
+	codec := &defaultCodec{}
 	ch := newChannel(c, WithBufSize(so.bufsize), WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
@@ -170,56 +178,69 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			if err := so.interceptor(ctx, ch); err != nil {
+			if err := so.interceptor(ctx, ch, codec); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-// interceptor reads one request header, resolves the target method from it, and
-// dispatches to the matching unary handler, handing it the same channel for the
-// request payload and the reply. The header is decoded with the entry registered
-// under encoding.Name; the body codec is resolved later, from the header's
-// content-subtype, by the handler that reads the payload.
+// interceptor reads one request off the channel, resolves the target method from
+// the header, and dispatches to the matching unary handler: it reads the payload
+// frame itself and hands the buffer to defaultMethodHandler.Handle, then writes
+// the reply the handler returned.
 //
-// Anything that does not resolve to a registered unary method — an unknown
+// A request that does not resolve to a registered unary method — an unknown
 // name, or a stream method, which grpcx does not serve — is answered with
-// codes.Unimplemented. The lookup walks the method table and compares with
-// path.Join each entry, so it is linear per request.
-func (so *ServerOptions) interceptor(ctx context.Context, ch Channel) error {
-	codec, err := so.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
+// codes.Unimplemented and the requested method path in the description. The
+// lookup walks the method table and compares with path.Join each entry, so it is
+// linear per request.
+//
+// The request header is decoded with the built-in protobuf codec Handle hands
+// in, never with a registry lookup: a header is always protobuf. The body codec
+// is resolved later, from the header's content-subtype, by
+// defaultMethodHandler.Handle.
+//
+// The answer still goes through the same reply path as a success. An empty
+// request subtype is normalized to encoding.Name in the reply options, so the
+// reply header always names the body format. A subtype this registry does not
+// hold fails the encode before anything is written; the error then travels back
+// to Handle, which ends the connection, and the caller waits for its read
+// deadline instead of reading a code.
+func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Codec) error {
 	opt, err := decodeCallOptions(ch, codec)
 	if err != nil {
 		return err
 	}
+	b, err := ch.Recv()
+	if err != nil {
+		return err
+	}
+	defer b.Free()
 	s := sender{Options: so.Options, Sender: ch}
-	info := &CallOptions{Code: uint32(codes.OK), StreamID: opt.StreamID, Encoding: opt.Encoding}
+	encodingName := cmp.Or(opt.EncodingName, encoding.Name)
+	info := &CallOptions{
+		Code:         uint32(codes.OK),
+		StreamID:     opt.StreamID,
+		EncodingName: encodingName,
+	}
 	for _, v := range so.desc.Methods {
 		if opt.FullMethodName != path.Join("/", so.desc.ServiceName, v.MethodName) {
 			continue
 		}
 		d := &defaultMethodHandler{
-			Options:  so.Options,
 			imp:      so.imp,
+			Options:  so.Options,
 			unaryInt: so.unaryInt,
 			Handler:  v.Handler,
 		}
-		reply, err := d.Handle(ctx, ch, WithCallOptions(opt))
+		reply, err := d.Handle(ctx, b, WithCallOptions(opt))
 		if err != nil {
 			info.Code, info.Desc = uint32(status.Code(err)), status.Convert(err).Message()
 			return s.send(&api.Empty{}, info)
 		}
 		return s.send(reply, info)
 	}
-	p, err := ch.Recv()
-	if err != nil {
-		return err
-	}
-	defer p.Free()
 	info.Code, info.Desc = uint32(codes.Unimplemented), opt.FullMethodName
 	return s.send(&api.Empty{}, info)
 }

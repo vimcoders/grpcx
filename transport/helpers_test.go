@@ -1,12 +1,26 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
 package transport
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/vimcoders/grpcx/encoding"
@@ -15,402 +29,367 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 )
 
-// countingBuffer is a Buffer with a free counter, so a test can prove that the
-// frame it handed out came back to the pool exactly once.
-type countingBuffer struct {
-	b     []byte
-	frees atomic.Int32
+// statusCode is the code err carries, or codes.OK when it carries none.
+func statusCode(err error) codes.Code {
+	return status.Code(err)
 }
 
-// Free counts the call instead of returning the bytes to the pool.
-func (c *countingBuffer) Free() {
-	c.frees.Add(1)
+// countedBuffer is a Buffer that records how many times it was freed, so a test
+// can assert the single-owner rule instead of inferring it.
+type countedBuffer struct {
+	data  []byte
+	frees int
 }
 
-// ReadOnlyData returns the bytes as they are.
-func (c *countingBuffer) ReadOnlyData() []byte {
-	return c.b
+// newCountedBuffer wraps data in a buffer that starts unfreed.
+func newCountedBuffer(data []byte) *countedBuffer {
+	return &countedBuffer{data: data}
 }
 
-// freeCount is how many times Free ran.
-func (c *countingBuffer) freeCount() int {
-	return int(c.frees.Load())
-}
+// Free records the call. The buffer stays readable, so a test can free and still
+// inspect what was freed.
+func (b *countedBuffer) Free() { b.frees++ }
 
-// countingPayload wraps b in a Buffer whose frees the test can read back.
-func countingPayload(b []byte) *countingBuffer {
-	return &countingBuffer{b: b}
-}
+// ReadOnlyData returns the bytes as given.
+func (b *countedBuffer) ReadOnlyData() []byte { return b.data }
 
-// pooledPayload returns b as a pool-backed defaultBuffer, the shape channel.Recv
-// hands out on a non-empty frame.
-func pooledPayload(b []byte) defaultBuffer {
-	return defaultBuffer(b)
-}
-
-// mustMarshal encodes m with the built-in proto codec and fails the test if it
-// cannot.
-func mustMarshal(t *testing.T, m any) []byte {
+// mustProto marshals m or fails the test.
+func mustProto(t *testing.T, m proto.Message) []byte {
 	t.Helper()
-	b, err := encoding.Marshal(m)
+	p, err := proto.Marshal(m)
 	if err != nil {
 		t.Fatalf("marshal %T: %v", m, err)
 	}
-	return b
+	return p
 }
 
-// fakeRecver serves the queued frames in order, so a test can drive the read
-// side of a call without a socket. An empty queue reads as a zero-length frame,
-// which is what a peer sends for a nil payload.
-type fakeRecver struct {
+// protoPayload is the frame bytes of a marshalled message.
+func protoPayload(t *testing.T, m proto.Message) Buffer {
+	t.Helper()
+	return newCountedBuffer(mustProto(t, m))
+}
+
+// headerPayload is a marshalled call header as a frame.
+func headerPayload(t *testing.T, h *api.CallOptions) Buffer {
+	t.Helper()
+	return newCountedBuffer(mustProto(t, h))
+}
+
+// decodeHeader unmarshals a call header out of a bare []byte frame.
+func decodeHeader(t *testing.T, b []byte) *api.CallOptions {
+	t.Helper()
+	var h api.CallOptions
+	if err := proto.Unmarshal(b, &h); err != nil {
+		t.Fatalf("decode header: %v", err)
+	}
+	return &h
+}
+
+// scriptedRecver hands out the scripted frames in order, then reports err. With
+// no error scripted, running past the last frame reports io.EOF, which is the
+// closed-pipe shape a test wants when it asserts no further read happens.
+type scriptedRecver struct {
 	frames []Buffer
 	err    error
+	reads  int
 }
 
-// Recv pops the next queued frame.
-func (f *fakeRecver) Recv() (Buffer, error) {
-	if f.err != nil {
-		return nil, f.err
+// Recv returns the next scripted frame.
+func (r *scriptedRecver) Recv() (Buffer, error) {
+	if r.reads < len(r.frames) {
+		b := r.frames[r.reads]
+		r.reads++
+		return b, nil
 	}
-	if len(f.frames) == 0 {
-		return emptyBuffer(nil), nil
+	if r.err != nil {
+		return nil, r.err
 	}
-	b := f.frames[0]
-	f.frames = f.frames[1:]
-	return b, nil
+	return nil, io.EOF
 }
 
-// remaining is how many frames are still queued, which is how a test checks that
-// a handler consumed exactly one request.
-func (f *fakeRecver) remaining() int {
-	return len(f.frames)
+// recordingSender records every Send call and reports the scripted error, if
+// any, before recording it.
+type recordingSender struct {
+	sends [][][]byte
+	err   error
 }
 
-// fakeSender records every frame it is handed, so a test can assert the wire
-// shape of one message: header frame first, payload frame second.
-type fakeSender struct {
-	mu     sync.Mutex
-	frames [][]byte
-	err    error
-	closes int
-}
-
-// Send copies the frames into the log. It refuses before copying when err is
-// set, the way a broken connection fails the whole write.
-func (f *fakeSender) Send(p ...[]byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.err != nil {
-		return f.err
+// Send records the frames it was given.
+func (s *recordingSender) Send(p ...[]byte) error {
+	if s.err != nil {
+		return s.err
 	}
-	for _, b := range p {
-		f.frames = append(f.frames, append([]byte(nil), b...))
-	}
+	cp := make([][]byte, len(p))
+	copy(cp, p)
+	s.sends = append(s.sends, cp)
 	return nil
 }
 
-// Close counts the calls, so a test can prove a handler does not close the
-// connection it was handed.
-func (f *fakeSender) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.closes++
-	return nil
-}
+// frames returns the recorded Send calls.
+func (s *recordingSender) frames() [][][]byte { return s.sends }
 
-// sent returns a copy of the frame log.
-func (f *fakeSender) sent() [][]byte {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([][]byte{}, f.frames...)
-}
-
-// fakeChannel is one connection seen as both ends of the framing: the server
-// handlers take a Channel, and the tests drive it from a queue on the read side
-// and a log on the write side.
+// fakeChannel is one connection seen from the transport: the frames a test
+// scripted for Recv, and the frames Send recorded.
 type fakeChannel struct {
-	recver fakeRecver
-	sender fakeSender
+	*recordingSender
+	*scriptedRecver
 }
 
-// Send implements Sender.
-func (f *fakeChannel) Send(p ...[]byte) error {
-	return f.sender.Send(p...)
+// newFakeChannel builds a channel that answers with frames, in order.
+func newFakeChannel(frames ...Buffer) *fakeChannel {
+	return &fakeChannel{
+		recordingSender: &recordingSender{},
+		scriptedRecver:  &scriptedRecver{frames: frames},
+	}
 }
 
-// Recv implements Recver.
-func (f *fakeChannel) Recv() (Buffer, error) {
-	return f.recver.Recv()
-}
+// failRecv makes the next Recv report err. The two embedded recorders both carry
+// an err field, so the channel has to say which one it means.
+func (c *fakeChannel) failRecv(err error) { c.scriptedRecver.err = err }
 
-// sent returns the frames written through the channel.
-func (f *fakeChannel) sent() [][]byte {
-	return f.sender.sent()
-}
+// sentCalls returns the frame batches Send was given. The embedded recorders each
+// expose a frames selector, so the channel names the sender's one explicitly.
+func (c *fakeChannel) sentCalls() [][][]byte { return c.recordingSender.frames() }
 
-// echoImpl answers Echo by appending "!", which makes a reply distinguishable
-// from its request.
-type echoImpl struct {
-	api.UnimplementedEchoServiceServer
-}
-
-// Echo implements api.EchoServiceServer.
-func (e *echoImpl) Echo(_ context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
-	return &api.EchoResponse{Message: req.Message + "!"}, nil
-}
-
-// fixedCodec is a codec that returns fixed bytes and can be told to fail, so a
-// test can reach the error branches of the wrappers and the sender.
+// fixedCodec is a Codec: the Buffer-facing interface the registry holds. It
+// records what it encoded and returns bytes the frame pool never owns, which is
+// the shape a caller-registered entry has after RegisterCodec wraps it.
 type fixedCodec struct {
-	out []byte
-	err error
+	name      string
+	marshaled []any
+	marshal   []byte
+	err       error
 }
 
-// Name implements encoding.Codec; it is the content-subtype a header names to
-// select this entry.
-func (c fixedCodec) Name() string {
-	return "fixed"
-}
+// Name reports the content-subtype the registry keys this codec by.
+func (c *fixedCodec) Name() string { return c.name }
 
-// Marshal implements encoding.Codec.
-func (c fixedCodec) Marshal(any) ([]byte, error) {
+// Marshal records the value and returns the scripted bytes.
+func (c *fixedCodec) Marshal(v any) (Buffer, error) {
+	c.marshaled = append(c.marshaled, v)
 	if c.err != nil {
 		return nil, c.err
 	}
-	return c.out, nil
+	return newCountedBuffer(c.marshal), nil
 }
 
-// Unmarshal implements encoding.Codec.
-func (c fixedCodec) Unmarshal([]byte, any) error {
-	return c.err
+// Unmarshal reports the scripted error.
+func (c *fixedCodec) Unmarshal(Buffer, any) error { return c.err }
+
+// byteCodec is an encoding.Codec: the shape a caller hands to emptyCodec and to
+// RegisterCodec, with the wire format reduced to bytes this fixture controls.
+type byteCodec struct {
+	name      string
+	marshaled []any
+	marshal   []byte
+	err       error
 }
 
-// protoCodec returns the built-in codec of package encoding, which the transport
-// uses for the call header and for proto bodies while batching is off.
-func protoCodec() encoding.Codec {
-	return encoding.GetCodec(encoding.Name)
-}
+// Name reports the content-subtype the entry is keyed by.
+func (c *byteCodec) Name() string { return c.name }
 
-// headerFrame is a request header ready to be read by fakeRecver. A header that
-// names no content-subtype gets the built-in one, which is what client.Invoke
-// puts on the wire; a test that wants a miss sets it to something else.
-func headerFrame(t *testing.T, opts *api.CallOptions) Buffer {
-	t.Helper()
-	if opts.Encoding == "" {
-		opts.Encoding = encoding.Name
+// Marshal records the value and returns the scripted bytes.
+func (c *byteCodec) Marshal(v any) ([]byte, error) {
+	c.marshaled = append(c.marshaled, v)
+	if c.err != nil {
+		return nil, c.err
 	}
-	return pooledPayload(mustMarshal(t, opts))
+	return c.marshal, nil
 }
 
-// payloadFrame is a message body ready to be read by fakeRecver.
-func payloadFrame(t *testing.T, m any) Buffer {
-	t.Helper()
-	return pooledPayload(mustMarshal(t, m))
+// Unmarshal reports the scripted error.
+func (c *byteCodec) Unmarshal([]byte, any) error { return c.err }
+
+// serviceDesc is a one-method service descriptor: the method name the dispatcher
+// compares against the request header, and the handler it runs.
+func serviceDesc(service, method string, fn grpc.MethodHandler) *grpc.ServiceDesc {
+	return &grpc.ServiceDesc{
+		ServiceName: service,
+		Methods: []grpc.MethodDesc{
+			{MethodName: method, Handler: fn},
+		},
+	}
 }
 
-// newTestClient builds a client on conn and starts its receive loop, so a call
-// can be made against a hand-written server end.
-func newTestClient(t *testing.T, conn net.Conn, opts ...Option) *client {
-	t.Helper()
-	ch := newChannel(conn, opts...)
+// echoHandler answers every request with the message it decoded.
+func echoHandler(_ any, _ context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+	var req api.EchoRequest
+	if err := dec(&req); err != nil {
+		return nil, err
+	}
+	return &api.EchoResponse{Message: req.Message + "!"}, nil
+}
+
+// echoService registers echoHandler under the name api.EchoService_Echo_FullMethodName
+// resolves to, so a dispatch needs only that path.
+func echoService() *grpc.ServiceDesc {
+	return serviceDesc("api.EchoService", "Echo", echoHandler)
+}
+
+// serverOptions builds default server options with the given options applied.
+func serverOptions(opts ...ServerOption) *ServerOptions {
+	so := DefaultServerOptions(opts...)
+	return &so
+}
+
+// builtInOptions builds client options whose registry holds the built-in entry,
+// the shape DialContext produces.
+func builtInOptions(opts ...Option) *Options {
 	o := DefaultOptions()
 	for _, v := range opts {
 		v(&o)
 	}
-	// Mirror DialContext: the built-in entry is appended after every option has
-	// run, so its shape follows the final batching threshold.
-	o.registeredCodecs = append(o.registeredCodecs, o.generateDefaultCodec())
-	c := &client{
-		SendCloser: ch,
-		Options:    o,
-		streams:    make(map[uint32]*clientStream),
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	go func() { _ = c.Handle(ctx, ch) }()
-	t.Cleanup(func() {
-		stop()
-		_ = c.Close()
-	})
-	return c
+	o.registeredCodecs = append(o.registeredCodecs, o.defaultCodec())
+	return &o
 }
 
-// startPipeServer serves one net.Pipe connection through ServerOptions.Handle
-// and dials a client to the other end. handleErr receives what Handle returns
-// once the connection ends.
-func startPipeServer(t *testing.T, opts ...ServerOption) (cli *client, cancel context.CancelFunc, handleErr <-chan error) {
+// dispatch feeds one request through the server interceptor and returns the
+// channel holding the reply frames plus the error the connection would end with.
+// The header codec is the one Handle builds, so the dispatch sees exactly what a
+// live connection sees.
+func dispatch(t *testing.T, so *ServerOptions, header *api.CallOptions, payload Buffer) (*fakeChannel, error) {
 	t.Helper()
-	cliConn, srvConn := net.Pipe()
-	so := DefaultServerOptions(opts...)
-	ctx, stop := context.WithCancel(context.Background())
-	errs := make(chan error, 1)
-	go func() { errs <- so.Handle(ctx, srvConn) }()
-	cli = newTestClient(t, cliConn)
-	t.Cleanup(stop)
-	return cli, stop, errs
+	ch := newFakeChannel(headerPayload(t, header), payload)
+	return ch, so.interceptor(context.Background(), ch, so.defaultCodec())
 }
 
-// echoService registers the generated Echo service, the shape a real service
-// descriptor arrives in.
-func echoService(impl api.EchoServiceServer) ServerOption {
-	return RegisterService(&api.EchoService_ServiceDesc, impl)
-}
-
-// serverOptions builds a ServerOptions with every option applied.
-func serverOptions(opts ...ServerOption) ServerOptions {
-	return DefaultServerOptions(opts...)
-}
-
-// newStreamUnderTest builds a clientStream over a sender, with a cancellable
-// context and a counter for its deregistrations.
-func newStreamUnderTest(sender SendCloser) (*clientStream, *atomic.Int32) {
-	ctx, cancel := context.WithCancel(context.Background())
-	var deleted atomic.Int32
-	s := &clientStream{
-		ctx:    ctx,
-		id:     7,
-		c:      make(chan *reply, 1),
-		cancel: cancel,
-		deleteStream: func(uint32) {
-			deleted.Add(1)
-		},
-		Sender: sender,
+// requestHeader is the header a well-formed unary call carries.
+func requestHeader(method string, streamID uint32) *api.CallOptions {
+	return &api.CallOptions{
+		FullMethodName: method,
+		StreamID:       streamID,
+		EncodingName:   encoding.Name,
 	}
-	return s, &deleted
 }
 
-// answeringSender stands in for the client connection: it reads the stream id
-// off the request header and answers through respond, so Invoke and RoundTrip
-// can be exercised without a socket.
-type answeringSender struct {
-	mu      sync.Mutex
-	c       *client
-	frames  [][]byte
-	closes  int
-	respond func(s *clientStream, header *api.CallOptions, payload []byte) error
-}
-
-// Send implements Sender.
-func (a *answeringSender) Send(p ...[]byte) error {
-	if len(p) != 2 {
-		return io.ErrShortWrite
+// replyHeader decodes the header frame the transport wrote first and asserts the
+// batch holds exactly one Send call with a header and a payload.
+func replyHeader(t *testing.T, ch *fakeChannel) *api.CallOptions {
+	t.Helper()
+	frames := ch.sentCalls()
+	if len(frames) != 1 {
+		t.Fatalf("channel holds %d Send calls, want 1", len(frames))
 	}
-	var header api.CallOptions
-	if err := encoding.Unmarshal(p[0], &header); err != nil {
+	if len(frames[0]) != 2 {
+		t.Fatalf("Send wrote %d frames, want header and payload", len(frames[0]))
+	}
+	return decodeHeader(t, frames[0][0])
+}
+
+// readFrameRaw reads one length-prefixed frame without touching *testing.T, so a
+// goroutine playing the peer can report an error instead of failing the test.
+//
+// net.Pipe makes a zero-length write wait for a reader, so an empty frame takes
+// one extra read to release the writer's handshake. On a real connection the
+// write returns at once and that read is a no-op.
+func readFrameRaw(conn net.Conn) ([]byte, error) {
+	var h [messageHeaderLength]byte
+	if _, err := io.ReadFull(conn, h[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(h[:])
+	if n == 0 {
+		if _, err := conn.Read(make([]byte, 0)); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	p := make([]byte, n)
+	if _, err := io.ReadFull(conn, p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// writeFrameErr and readFrame live in channel_test.go: the frame writer is one
+// length-prefixed write, and the reader used here is readFrameRaw, which also
+// releases a zero-length write.
+
+// answerPeer plays the far side of one call: it reads the request header and
+// payload, reports the header through seen when the caller wants it, and writes
+// the reply frames the caller asked for.
+func answerPeer(peer net.Conn, code codes.Code, desc string, body proto.Message, seen chan<- *api.CallOptions) error {
+	hdr, err := readFrameRaw(peer)
+	if err != nil {
 		return err
 	}
-	a.mu.Lock()
-	a.frames = append(a.frames, append([]byte(nil), p[0]...), append([]byte(nil), p[1]...))
-	a.mu.Unlock()
-	s := a.c.getStream(header.StreamID)
-	if s == nil {
-		return status.Unavailable.Err()
+	if _, err := readFrameRaw(peer); err != nil {
+		return err
 	}
-	if a.respond == nil {
-		return nil
+	var h api.CallOptions
+	if err := proto.Unmarshal(hdr, &h); err != nil {
+		return err
 	}
-	return a.respond(s, &header, p[1])
+	if seen != nil {
+		seen <- &h
+	}
+	// A reply body is never empty: net.Pipe would make its zero-length write wait
+	// for a reader that has already moved on.
+	if body == nil {
+		body = &api.EchoResponse{Message: "ok"}
+	}
+	rh := &api.CallOptions{Code: uint32(code), Desc: desc, StreamID: h.StreamID, EncodingName: encoding.Name}
+	hp, err := proto.Marshal(rh)
+	if err != nil {
+		return err
+	}
+	if err := writeFrameErr(peer, hp); err != nil {
+		return err
+	}
+	bp, err := proto.Marshal(body)
+	if err != nil {
+		return err
+	}
+	return writeFrameErr(peer, bp)
 }
 
-// Close implements io.Closer.
-func (a *answeringSender) Close() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.closes++
-	return nil
+// pipeClient is a client wired to the far end of a net.Pipe, so a test can play
+// the peer by reading and writing frames itself.
+type pipeClient struct {
+	rt   *client
+	peer net.Conn
 }
 
-// sent returns the frames the client wrote.
-func (a *answeringSender) sent() [][]byte {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([][]byte{}, a.frames...)
-}
-
-// closeCount is how many times Close ran.
-func (a *answeringSender) closeCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.closes
-}
-
-// newClientOnSender builds a client whose connection is an answeringSender, with
-// the respond hook installed before the client is handed out.
-func newClientOnSender(t *testing.T, respond func(*clientStream, *api.CallOptions, []byte) error, opts ...Option) (*client, *answeringSender) {
+// newPipeClient dials a net.Pipe through newChannel and starts the receive loop
+// the way DialContext does: with a context that never ends, so Close is the way
+// down.
+func newPipeClient(t *testing.T, opts ...Option) *pipeClient {
 	t.Helper()
-	o := DefaultOptions()
-	for _, v := range opts {
-		v(&o)
+	local, peer := net.Pipe()
+	ch := newChannel(local, opts...)
+	opt := DefaultOptions()
+	for _, o := range opts {
+		o(&opt)
 	}
-	o.registeredCodecs = append(o.registeredCodecs, o.generateDefaultCodec())
-	a := &answeringSender{respond: respond}
-	c := &client{
-		Options: o,
-		streams: make(map[uint32]*clientStream),
+	opt.registeredCodecs = append(opt.registeredCodecs, opt.defaultCodec())
+	rt := &client{
+		SendCloser: ch,
+		Options:    opt,
+		streams:    make(map[uint32]*clientStream),
 	}
-	c.SendCloser = a
-	a.c = c
-	t.Cleanup(func() { _ = c.Close() })
-	return c, a
+	ctx, cancel := context.WithCancel(context.WithoutCancel(context.Background()))
+	go func() { _ = rt.Handle(ctx, ch) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = peer.Close()
+		_ = rt.Close()
+		_ = ch.Close()
+	})
+	return &pipeClient{rt: rt, peer: peer}
 }
 
-// newTestSender builds the sender a handler writes replies through, carrying the
-// built-in registry entry that DialContext and DefaultServerOptions append.
-func newTestSender(f SendCloser) *sender {
-	o := DefaultOptions()
-	o.registeredCodecs = append(o.registeredCodecs, o.generateDefaultCodec())
-	return &sender{Options: o, Sender: f}
-}
-
-// replyOnSlot is the respond hook most tests want: it fills the stream's receive
-// slot exactly the way clientStream.Handle does once the frame is off the wire.
-func replyOnSlot(code codes.Code, desc string) func(*clientStream, *api.CallOptions, []byte) error {
-	return func(s *clientStream, _ *api.CallOptions, payload []byte) error {
-		s.c <- &reply{
-			CallOption: WithCallOptions(&api.CallOptions{Code: uint32(code), Desc: desc}),
-			Buffer:     pooledPayload(payload),
-		}
-		return nil
-	}
-}
-
-// replyEcho answers the way the echo service does, so a call can be handed a
-// failing status through the same hook.
-func replyEcho(t *testing.T, code codes.Code, desc string) func(*clientStream, *api.CallOptions, []byte) error {
-	t.Helper()
-	return func(s *clientStream, _ *api.CallOptions, payload []byte) error {
-		var req api.EchoRequest
-		if err := encoding.Unmarshal(payload, &req); err != nil {
-			return err
-		}
-		body := mustMarshal(t, &api.EchoResponse{Message: req.Message + "!"})
-		s.c <- &reply{
-			CallOption: WithCallOptions(&api.CallOptions{Code: uint32(code), Desc: desc}),
-			Buffer:     pooledPayload(body),
-		}
-		return nil
-	}
-}
-
-var (
-	_ grpc.ClientStream = (*clientStream)(nil)
-	_ SendCloser        = (*fakeSender)(nil)
-	_ Channel           = (*fakeChannel)(nil)
-	_ encoding.Codec    = fixedCodec{}
-)
-
-// joinPairs renders a flat metadata slice so a test can compare it in one
-// expression.
-func joinPairs(pairs []string) string {
-	var b strings.Builder
-	for i := 0; i+1 < len(pairs); i += 2 {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(pairs[i])
-		b.WriteByte('=')
-		b.WriteString(pairs[i+1])
-	}
-	return b.String()
+// newClientStream builds a stream the test drives by hand: a one-slot reply
+// channel, a recording sender and a context the test can cancel.
+func newClientStream(id uint32) (*clientStream, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &clientStream{
+		Sender: &recordingSender{},
+		ctx:    ctx,
+		id:     id,
+		c:      make(chan *reply, 1),
+		cancel: cancel,
+	}, cancel
 }

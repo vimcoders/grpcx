@@ -155,7 +155,7 @@ type Buffer interface {
 // advertises on the wire, and it is the key the registry resolves a header
 // against.
 //
-// Two wrappers exist, and Options.generateDefaultCodec picks between them for the
+// Two wrappers exist, and Options.defaultCodec picks between them for the
 // built-in entry from the batching threshold. defaultCodec handles proto.Message
 // with protobuf in both directions, using a pool buffer when marshalling, and
 // holds nothing else: a value that is not a proto.Message is refused with

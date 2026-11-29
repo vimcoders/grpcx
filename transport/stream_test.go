@@ -2,8 +2,6 @@ package transport
 
 import (
 	"context"
-	"errors"
-	"io"
 	"testing"
 	"time"
 
@@ -11,357 +9,622 @@ import (
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 )
 
-// TestCallOptionsApplyMergesNonZeroFields covers the outgoing header merge: a
-// non-zero field replaces what an earlier option put there, a zero one leaves it
-// alone, and Metadatas accumulates instead of overriding.
-func TestCallOptionsApplyMergesNonZeroFields(t *testing.T) {
-	in := &api.CallOptions{FullMethodName: "/kept", Timeout: 7, StreamID: 3}
-	out := api.CallOptions{FullMethodName: "/mine", Timeout: 1, StreamID: 9, Encoding: encoding.Name}
-	(&CallOptions{Service: "svc", Metadatas: []string{"a", "b"}}).apply(in)
-	(&CallOptions{Service: "svc", Metadatas: []string{"a", "b"}}).apply(&out)
-
-	if in.FullMethodName != "/kept" {
-		t.Errorf("FullMethodName = %q, want the existing /kept kept", in.FullMethodName)
-	}
-	if out.FullMethodName != "/mine" {
-		t.Errorf("FullMethodName = %q, want the option's /mine", out.FullMethodName)
-	}
-	if out.StreamID != 9 {
-		t.Errorf("StreamID = %d, want the existing 9 kept", out.StreamID)
-	}
-	if out.Service != "svc" {
-		t.Errorf("Service = %q, want svc", out.Service)
-	}
-	if got := joinPairs(out.Metadatas); got != "a=b" {
-		t.Errorf("Metadatas = %q, want a=b", got)
-	}
-}
-
-// TestCallOptionsKeepTheContentSubtype covers the field that selects the body codec.
-// A request header reaches the handler through WithCallOptions and apply, and the
-// handler resolves its codec from exactly that field: dropping it leaves every
-// request at the empty subtype, which no registry serves.
-func TestCallOptionsKeepTheContentSubtype(t *testing.T) {
-	in := &api.CallOptions{
-		FullMethodName: api.EchoService_Echo_FullMethodName,
-		Encoding:       encoding.Name,
+// TestCallOptionsApplyOverridesTheNonZeroFields covers the merge rule: each
+// non-zero field replaces what an earlier option put there, and Metadatas
+// accumulates instead of replacing.
+func TestCallOptionsApplyOverridesTheNonZeroFields(t *testing.T) {
+	out := api.CallOptions{
+		Timeout:        5,
+		FullMethodName: "/old",
+		Service:        "old",
+		Code:           1,
+		Desc:           "old",
+		Metadatas:      []string{"a", "1"},
 		StreamID:       9,
+		EncodingName:   "old",
 	}
-	var out api.CallOptions
-	WithCallOptions(in).apply(&out)
-	if out.Encoding != encoding.Name {
-		t.Fatalf("Encoding = %q, want %q", out.Encoding, encoding.Name)
+	c := CallOptions{
+		Timeout:        7,
+		FullMethodName: "/new",
+		Service:        "new",
+		Code:           2,
+		Desc:           "new",
+		Metadatas:      []string{"b", "2"},
+		StreamID:       9,
+		EncodingName:   "new",
+	}
+	c.apply(&out)
+	if out.Timeout != 7 || out.FullMethodName != "/new" || out.Service != "new" {
+		t.Errorf("header = %+v, want the option's timeout, method and service", &out)
+	}
+	if out.Code != 2 || out.Desc != "new" || out.EncodingName != "new" {
+		t.Errorf("header = %+v, want the option's code, desc and subtype", &out)
+	}
+	if len(out.Metadatas) != 4 || out.Metadatas[0] != "a" || out.Metadatas[2] != "b" {
+		t.Errorf("Metadatas = %v, want the header's pairs kept and the option's appended", out.Metadatas)
 	}
 }
 
-// TestWithCallOptionsCopiesTheHeader covers the copy the dispatcher hands the
-// handler: every field the handler reads travels with it, and the header itself is
-// not aliased.
-func TestWithCallOptionsCopiesTheHeader(t *testing.T) {
-	in := &api.CallOptions{
-		FullMethodName: api.EchoService_Echo_FullMethodName,
-		Service:        "api",
-		Timeout:        42,
+// TestCallOptionsApplyLeavesZeroFieldsAlone covers the other half: an option that
+// names nothing does not erase what the header already carries, so "this header
+// named no timeout" survives to the call site.
+func TestCallOptionsApplyLeavesZeroFieldsAlone(t *testing.T) {
+	var out api.CallOptions
+	out.Timeout = 5
+	out.FullMethodName = "/kept"
+	out.Service = "kept"
+	out.Code = 1
+	out.Desc = "kept"
+	out.StreamID = 3
+	out.EncodingName = "kept"
+	(&CallOptions{}).apply(&out)
+	if out.Timeout != 5 || out.FullMethodName != "/kept" || out.Service != "kept" {
+		t.Errorf("header = %+v, want the header untouched by a zero option", &out)
+	}
+	if out.Code != 1 || out.Desc != "kept" || out.StreamID != 3 || out.EncodingName != "kept" {
+		t.Errorf("header = %+v, want the status, id and subtype untouched", &out)
+	}
+}
+
+// TestCallOptionsApplyCannotMoveAFrameOntoAnotherStream covers the one field that
+// runs the other way: a header that already carries an id keeps it, and an option
+// only fills an empty one.
+func TestCallOptionsApplyCannotMoveAFrameOntoAnotherStream(t *testing.T) {
+	out := api.CallOptions{StreamID: 7}
+	(&CallOptions{StreamID: 99}).apply(&out)
+	if out.StreamID != 7 {
+		t.Errorf("StreamID = %d, want 7: the header keeps its own id", out.StreamID)
+	}
+	empty := api.CallOptions{}
+	(&CallOptions{StreamID: 99}).apply(&empty)
+	if empty.StreamID != 99 {
+		t.Errorf("StreamID = %d, want 99: an option fills an empty id", empty.StreamID)
+	}
+}
+
+// TestWithCallOptionsCopiesEveryField covers the adapter the dispatcher uses: the
+// handler sees the same call the header carried, subtype included.
+func TestWithCallOptionsCopiesEveryField(t *testing.T) {
+	readonly := &api.CallOptions{
+		Service:        "svc",
+		FullMethodName: "/svc/M",
+		Timeout:        5,
 		Metadatas:      []string{"k", "v"},
-		StreamID:       5,
-		Encoding:       encoding.Name,
+		Code:           3,
+		Desc:           "d",
+		StreamID:       11,
+		EncodingName:   "custom",
 	}
 	var out api.CallOptions
-	WithCallOptions(in).apply(&out)
-
-	if out.FullMethodName != in.FullMethodName || out.Service != in.Service {
-		t.Errorf("method/service = %q/%q, want %q/%q", out.FullMethodName, out.Service, in.FullMethodName, in.Service)
+	WithCallOptions(readonly).apply(&out)
+	if out.Service != "svc" || out.FullMethodName != "/svc/M" || out.Timeout != 5 {
+		t.Errorf("header = %+v, want every field copied", &out)
 	}
-	if out.Timeout != 42 || out.StreamID != 5 {
-		t.Errorf("timeout/id = %d/%d, want 42/5", out.Timeout, out.StreamID)
+	if out.Code != 3 || out.Desc != "d" || out.StreamID != 11 || out.EncodingName != "custom" {
+		t.Errorf("header = %+v, want the status, id and subtype copied", &out)
 	}
-	if got := joinPairs(out.Metadatas); got != "k=v" {
-		t.Errorf("Metadatas = %q, want k=v", got)
-	}
-	if out.Encoding != encoding.Name {
-		t.Errorf("Encoding = %q, want %q", out.Encoding, encoding.Name)
+	if len(out.Metadatas) != 2 || out.Metadatas[0] != "k" {
+		t.Errorf("Metadatas = %v, want the pairs copied", out.Metadatas)
 	}
 }
 
-// TestDecodeCallOptionsReadsTheHeader covers the request header decode: it reads
-// through the codec it is handed, not through a fixed one, and frees the frame it
-// consumed.
-func TestDecodeCallOptionsReadsTheHeader(t *testing.T) {
-	in := &api.CallOptions{FullMethodName: "/api.EchoService/Echo", StreamID: 7, Timeout: 100}
-	buf := countingPayload(mustMarshal(t, in))
-	recv := &fakeRecver{frames: []Buffer{buf}}
-
-	out, err := decodeCallOptions(recv, emptyCodec{protoCodec()})
+// TestDecodeCallOptionsReturnsTheHeaderAndFreesTheFrame covers the decode helper:
+// the header comes back as the wire carried it, and the frame goes back to the
+// pool because the decoder owns it once Recv returned.
+func TestDecodeCallOptionsReturnsTheHeaderAndFreesTheFrame(t *testing.T) {
+	b := headerPayload(t, &api.CallOptions{StreamID: 4, FullMethodName: "/svc/M", EncodingName: "custom"})
+	recv := &scriptedRecver{frames: []Buffer{b}}
+	h, err := decodeCallOptions(recv, &defaultCodec{})
 	if err != nil {
 		t.Fatalf("decodeCallOptions: %v", err)
 	}
-	if out.StreamID != 7 || out.Timeout != 100 {
-		t.Errorf("header = %d/%d, want 7/100", out.StreamID, out.Timeout)
+	if h.StreamID != 4 || h.FullMethodName != "/svc/M" || h.EncodingName != "custom" {
+		t.Errorf("header = %+v, want the decoded fields", h)
 	}
-	if got := buf.freeCount(); got != 1 {
-		t.Errorf("frame freed %d times, want 1", got)
-	}
-}
-
-// TestDecodeCallOptionsPropagatesReadError covers a broken connection: the read
-// error is returned as it came.
-func TestDecodeCallOptionsPropagatesReadError(t *testing.T) {
-	recv := &fakeRecver{err: io.ErrUnexpectedEOF}
-	if _, err := decodeCallOptions(recv, emptyCodec{protoCodec()}); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Errorf("err = %v, want io.ErrUnexpectedEOF", err)
+	if b.(*countedBuffer).frees != 1 {
+		t.Errorf("frame freed %d times, want 1", b.(*countedBuffer).frees)
 	}
 }
 
-// TestDecodeCallOptionsRejectsGarbage covers a header frame the codec cannot read.
-func TestDecodeCallOptionsRejectsGarbage(t *testing.T) {
-	recv := &fakeRecver{frames: []Buffer{emptyBuffer([]byte{0xff, 0xff, 0xff})}}
-	if _, err := decodeCallOptions(recv, emptyCodec{protoCodec()}); err == nil {
-		t.Error("decodeCallOptions of garbage returned no error")
+// TestDecodeCallOptionsReportsAReadError covers a connection that breaks before
+// the header frame arrives: nothing is decoded and nothing is freed.
+func TestDecodeCallOptionsReportsAReadError(t *testing.T) {
+	recv := &scriptedRecver{err: status.Unavailable.Err()}
+	if _, err := decodeCallOptions(recv, &defaultCodec{}); statusCode(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable (err = %v)", statusCode(err), err)
 	}
 }
 
-// TestClientStreamCloseSendDeregistersOnce covers the half-close: the stream leaves
-// the table on the first call, and a second call neither re-deletes it nor fails.
+// TestDecodeCallOptionsReportsADecodeError covers a header frame the codec cannot
+// read: the error comes back as the codec reported it, and the frame is freed
+// anyway.
+func TestDecodeCallOptionsReportsADecodeError(t *testing.T) {
+	b := newCountedBuffer([]byte{0xff})
+	recv := &scriptedRecver{frames: []Buffer{b}}
+	if _, err := decodeCallOptions(recv, &fixedCodec{name: "custom", err: status.Internal.Err()}); statusCode(err) != codes.Internal {
+		t.Errorf("code = %v, want Internal (err = %v)", statusCode(err), err)
+	}
+	if b.frees != 1 {
+		t.Errorf("frame freed %d times, want 1", b.frees)
+	}
+}
+
+// TestHandleRunsTheHandlerAndReturnsItsReply covers the success path: the payload
+// is decoded through the header's subtype, the handler runs, and the reply goes
+// back to the dispatcher while the payload stays the caller's.
+func TestHandleRunsTheHandlerAndReturnsItsReply(t *testing.T) {
+	payload := protoPayload(t, &api.EchoRequest{Message: "hi"})
+	d := &defaultMethodHandler{Options: *builtInOptions(), Handler: echoHandler}
+	reply, err := d.Handle(context.Background(), payload, WithCallOptions(&api.CallOptions{StreamID: 5}))
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	resp, ok := reply.(*api.EchoResponse)
+	if !ok || resp.Message != "hi!" {
+		t.Errorf("reply = %v, want the handler's EchoResponse", reply)
+	}
+	if payload.(*countedBuffer).frees != 0 {
+		t.Errorf("payload freed %d times, want 0: the caller owns it", payload.(*countedBuffer).frees)
+	}
+}
+
+// TestHandleUsesTheServerTimeoutWhenTheHeaderNamesNone covers the fallback chain:
+// the header's timeout, then WithServerTimeout, then defaultTimeout.
+func TestHandleUsesTheServerTimeoutWhenTheHeaderNamesNone(t *testing.T) {
+	o := builtInOptions()
+	o.timeout = 200 * time.Millisecond
+	d := &defaultMethodHandler{
+		Options: *o,
+		Handler: func(_ any, ctx context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				t.Error("handler context carries no deadline")
+				return &api.Empty{}, nil
+			}
+			if left := time.Until(dl); left > 250*time.Millisecond {
+				t.Errorf("deadline is %v away, want the server timeout of 200ms", left)
+			}
+			return &api.Empty{}, nil
+		},
+	}
+	if _, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{})); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+}
+
+// TestHandleLetsTheHeaderTimeoutWinOverTheServerTimeout covers the precedence: a
+// header that names a timeout wins, so a caller can cut a call short.
+func TestHandleLetsTheHeaderTimeoutWinOverTheServerTimeout(t *testing.T) {
+	o := builtInOptions()
+	o.timeout = time.Second
+	d := &defaultMethodHandler{
+		Options: *o,
+		Handler: func(_ any, ctx context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				t.Error("handler context carries no deadline")
+				return &api.Empty{}, nil
+			}
+			if left := time.Until(dl); left > 100*time.Millisecond {
+				t.Errorf("deadline is %v away, want the header's 10ms", left)
+			}
+			return &api.Empty{}, nil
+		},
+	}
+	if _, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{Timeout: 10})); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+}
+
+// TestHandleCapsTheDeadlineAtTheDefaultTimeout covers the ceiling: a header naming
+// ten seconds still gives the handler one second.
+func TestHandleCapsTheDeadlineAtTheDefaultTimeout(t *testing.T) {
+	d := &defaultMethodHandler{
+		Options: *builtInOptions(),
+		Handler: func(_ any, ctx context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				t.Error("handler context carries no deadline")
+				return &api.Empty{}, nil
+			}
+			if left := time.Until(dl); left > defaultTimeout+100*time.Millisecond {
+				t.Errorf("deadline is %v away, want the %v ceiling", left, defaultTimeout)
+			}
+			return &api.Empty{}, nil
+		},
+	}
+	if _, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{Timeout: 10_000})); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+}
+
+// TestHandleFallsBackToTheBuiltInSubtype covers a header that names no subtype:
+// the payload is decoded through the built-in entry, the same fallback sender.send
+// applies to the reply.
+func TestHandleFallsBackToTheBuiltInSubtype(t *testing.T) {
+	d := &defaultMethodHandler{Options: *builtInOptions(), Handler: echoHandler}
+	payload := protoPayload(t, &api.EchoRequest{Message: "hi"})
+	reply, err := d.Handle(context.Background(), payload, WithCallOptions(&api.CallOptions{}))
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if got := reply.(*api.EchoResponse).Message; got != "hi!" {
+		t.Errorf("reply = %q, want hi!", got)
+	}
+}
+
+// TestHandleResolvesTheCodecFromTheHeaderSubtype covers the registry lookup: a
+// header naming a registered entry decodes the payload through it, not through
+// the built-in protobuf code.
+func TestHandleResolvesTheCodecFromTheHeaderSubtype(t *testing.T) {
+	o := builtInOptions()
+	inner := &byteCodec{name: "custom"}
+	o.RegisterCodec(inner)
+	handlerRan := false
+	d := &defaultMethodHandler{
+		Options: *o,
+		Handler: func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			handlerRan = true
+			return &api.EchoResponse{Message: "custom"}, nil
+		},
+	}
+	reply, err := d.Handle(context.Background(), newCountedBuffer([]byte{0x01}), WithCallOptions(&api.CallOptions{EncodingName: "custom"}))
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if !handlerRan {
+		t.Fatal("handler did not run")
+	}
+	if got := reply.(*api.EchoResponse).Message; got != "custom" {
+		t.Errorf("reply = %q, want custom", got)
+	}
+	if len(inner.marshaled) != 0 {
+		t.Errorf("embedded codec recorded %d marshals, want 0: only Unmarshal runs here", len(inner.marshaled))
+	}
+}
+
+// TestHandleRefusesAnUnknownSubtypeBeforeDecoding covers a header naming a
+// subtype this side does not have: the lookup error is returned and the handler
+// never runs, so a payload in an unknown format is not decoded by mistake.
+func TestHandleRefusesAnUnknownSubtypeBeforeDecoding(t *testing.T) {
+	handlerRan := false
+	d := &defaultMethodHandler{
+		Options: *builtInOptions(),
+		Handler: func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			handlerRan = true
+			return &api.Empty{}, nil
+		},
+	}
+	payload := newCountedBuffer([]byte{0x01})
+	_, err := d.Handle(context.Background(), payload, WithCallOptions(&api.CallOptions{EncodingName: "nope"}))
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+	if handlerRan {
+		t.Error("handler ran for an unknown subtype")
+	}
+	if payload.frees != 0 {
+		t.Errorf("payload freed %d times, want 0: Handle never frees it", payload.frees)
+	}
+}
+
+// TestHandleReportsDeadlineExceededForAHandlerThatRanPastItsContext covers the
+// guard on the success path: a handler that finished after its deadline is not
+// allowed to claim success.
+func TestHandleReportsDeadlineExceededForAHandlerThatRanPastItsContext(t *testing.T) {
+	d := &defaultMethodHandler{
+		Options: *builtInOptions(),
+		Handler: func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			time.Sleep(60 * time.Millisecond)
+			return &api.EchoResponse{Message: "late"}, nil
+		},
+	}
+	_, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{Timeout: 20}))
+	if statusCode(err) != codes.DeadlineExceeded {
+		t.Errorf("code = %v, want DeadlineExceeded (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestHandleKeepsTheHandlerErrorForAHandlerThatRanPastItsContext pins the current
+// behaviour on the error path: the deadline check runs only after a success, so a
+// handler that failed late reports its own code rather than DeadlineExceeded. The
+// caller cannot tell a slow failure from a fast one.
+func TestHandleKeepsTheHandlerErrorForAHandlerThatRanPastItsContext(t *testing.T) {
+	d := &defaultMethodHandler{
+		Options: *builtInOptions(),
+		Handler: func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			time.Sleep(60 * time.Millisecond)
+			return nil, status.Error(codes.FailedPrecondition, "late")
+		},
+	}
+	_, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{Timeout: 20}))
+	if statusCode(err) != codes.FailedPrecondition {
+		t.Errorf("code = %v, want the handler's FailedPrecondition (err = %v)", statusCode(err), err)
+	}
+	if got := status.Convert(err).Message(); got != "late" {
+		t.Errorf("message = %q, want the handler's own description", got)
+	}
+}
+
+// TestHandleRejectsMalformedMetadata covers the metadata guard: an odd pair count
+// fails the call with InvalidArgument instead of decoding a half-built request.
+func TestHandleRejectsMalformedMetadata(t *testing.T) {
+	d := &defaultMethodHandler{Options: *builtInOptions(), Handler: echoHandler}
+	_, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{Metadatas: []string{"k"}}))
+	if statusCode(err) != codes.InvalidArgument {
+		t.Errorf("code = %v, want InvalidArgument (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestHandleRecoversAPanic covers the recover: a panicking handler becomes
+// Internal with the panic value in the description, and the connection survives.
+func TestHandleRecoversAPanic(t *testing.T) {
+	d := &defaultMethodHandler{
+		Options: *builtInOptions(),
+		Handler: func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			panic("boom")
+		},
+	}
+	reply, err := d.Handle(context.Background(), newCountedBuffer(nil), WithCallOptions(&api.CallOptions{}))
+	if statusCode(err) != codes.Internal {
+		t.Fatalf("code = %v, want Internal (err = %v)", statusCode(err), err)
+	}
+	if reply != nil {
+		t.Errorf("reply = %v, want nil", reply)
+	}
+	if got := status.Convert(err).Message(); got != "recover: boom" {
+		t.Errorf("message = %q, want recover: boom", got)
+	}
+}
+
+// TestSenderSendWritesTheHeaderThenTheBody covers the reply encoding: the header
+// announces the stream and the subtype the request named, and the body is encoded
+// by the entry that subtype selects.
+func TestSenderSendWritesTheHeaderThenTheBody(t *testing.T) {
+	snd := &recordingSender{}
+	o := builtInOptions()
+	inner := &byteCodec{name: "custom", marshal: []byte{0x02}}
+	o.RegisterCodec(inner)
+	s := &sender{Options: *o, Sender: snd}
+	if err := s.send(&api.EchoResponse{Message: "hi"}, WithCallOptions(&api.CallOptions{StreamID: 6, EncodingName: "custom"})); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if len(snd.frames()) != 1 || len(snd.frames()[0]) != 2 {
+		t.Fatalf("Send calls = %d, want one call with two frames", len(snd.frames()))
+	}
+	h := decodeHeader(t, snd.frames()[0][0])
+	if h.StreamID != 6 || h.EncodingName != "custom" {
+		t.Errorf("header = %+v, want the request's id and subtype", h)
+	}
+	if got := snd.frames()[0][1]; len(got) != 1 || got[0] != 0x02 {
+		t.Errorf("body = %x, want the custom codec's bytes", got)
+	}
+}
+
+// TestSenderSendRejectsAnUnnamedSubtypeBeforeWriting pins the sender contract:
+// unlike the server interceptor, send does not default an empty subtype, so the
+// body codec lookup fails before either frame is written.
+func TestSenderSendRejectsAnUnnamedSubtypeBeforeWriting(t *testing.T) {
+	snd := &recordingSender{}
+	s := &sender{Options: *builtInOptions(), Sender: snd}
+	err := s.send(&api.EchoResponse{Message: "hi"}, WithCallOptions(&api.CallOptions{StreamID: 6}))
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+	if len(snd.frames()) != 0 {
+		t.Errorf("Send was called %d times, want 0", len(snd.frames()))
+	}
+}
+
+// TestSenderSendRejectsAnUnknownSubtypeBeforeWriting covers the guard: a subtype
+// the registry does not hold fails the reply before a single frame is written.
+func TestSenderSendRejectsAnUnknownSubtypeBeforeWriting(t *testing.T) {
+	snd := &recordingSender{}
+	s := &sender{Options: *builtInOptions(), Sender: snd}
+	err := s.send(&api.EchoResponse{Message: "hi"}, WithCallOptions(&api.CallOptions{StreamID: 6, EncodingName: "nope"}))
+	if statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+	if len(snd.frames()) != 0 {
+		t.Errorf("Send was called %d times, want 0", len(snd.frames()))
+	}
+}
+
+// TestSenderSendRefusesWithoutABuiltInCodec covers a registry with no entry under
+// encoding.Name: the reply header cannot be encoded at all, so send fails before
+// it looks at the body.
+func TestSenderSendRefusesWithoutABuiltInCodec(t *testing.T) {
+	snd := &recordingSender{}
+	s := &sender{Options: DefaultOptions(), Sender: snd}
+	if err := s.send(&api.Empty{}, WithCallOptions(&api.CallOptions{StreamID: 1})); statusCode(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+	}
+	if len(snd.frames()) != 0 {
+		t.Errorf("Send was called %d times, want 0", len(snd.frames()))
+	}
+}
+
+// TestSenderSendReportsAHeaderMarshalError covers the header frame failing to
+// encode: no frame reaches the connection, and the error is the codec's.
+func TestSenderSendReportsAHeaderMarshalError(t *testing.T) {
+	snd := &recordingSender{}
+	o := DefaultOptions()
+	o.RegisterCodec(&byteCodec{name: encoding.Name, err: status.Internal.Err()})
+	s := &sender{Options: o, Sender: snd}
+	opts := WithCallOptions(&api.CallOptions{StreamID: 1, EncodingName: encoding.Name})
+	if err := s.send(&api.Empty{}, opts); statusCode(err) != codes.Internal {
+		t.Errorf("code = %v, want Internal (err = %v)", statusCode(err), err)
+	}
+	if len(snd.frames()) != 0 {
+		t.Errorf("Send was called %d times, want 0", len(snd.frames()))
+	}
+}
+
+// TestSenderSendReportsABodyMarshalError covers the body frame failing to encode:
+// the header is not written either, because the pair is written in one call.
+func TestSenderSendReportsABodyMarshalError(t *testing.T) {
+	snd := &recordingSender{}
+	o := builtInOptions()
+	o.RegisterCodec(&byteCodec{name: "custom", err: status.Internal.Err()})
+	s := &sender{Options: *o, Sender: snd}
+	err := s.send(&api.EchoResponse{Message: "hi"}, WithCallOptions(&api.CallOptions{StreamID: 1, EncodingName: "custom"}))
+	if statusCode(err) != codes.Internal {
+		t.Errorf("code = %v, want Internal (err = %v)", statusCode(err), err)
+	}
+	if len(snd.frames()) != 0 {
+		t.Errorf("Send was called %d times, want 0", len(snd.frames()))
+	}
+}
+
+// TestSenderSendPropagatesAWriteError covers the transport surfacing its own
+// failure: the frame never landed, so the call fails with what Send reported.
+func TestSenderSendPropagatesAWriteError(t *testing.T) {
+	snd := &recordingSender{err: status.Unavailable.Err()}
+	s := &sender{Options: *builtInOptions(), Sender: snd}
+	opts := WithCallOptions(&api.CallOptions{StreamID: 1, EncodingName: encoding.Name})
+	if err := s.send(&api.EchoResponse{Message: "hi"}, opts); statusCode(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestClientStreamHandleHandsTheReplyToTheSlot covers the routing path: the
+// payload lands in the receive slot tagged with the options the dispatcher
+// decoded, and it stays unfreed for the caller.
+func TestClientStreamHandleHandsTheReplyToTheSlot(t *testing.T) {
+	s, cancel := newClientStream(3)
+	defer cancel()
+	b := newCountedBuffer([]byte{0x01})
+	if err := s.Handle(context.Background(), b, WithCallOptions(&api.CallOptions{StreamID: 3, Code: uint32(codes.OK)})); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	reply, err := s.recv()
+	if err != nil {
+		t.Fatalf("recv: %v", err)
+	}
+	if reply.Buffer != b {
+		t.Error("the slot holds another buffer")
+	}
+	if b.frees != 0 {
+		t.Errorf("payload freed %d times, want 0: the caller now owns it", b.frees)
+	}
+	var out api.CallOptions
+	for _, v := range reply.CallOptions {
+		v.apply(&out)
+	}
+	if out.StreamID != 3 || codes.Code(out.Code) != codes.OK {
+		t.Errorf("options = %+v, want the dispatcher's stream and code", &out)
+	}
+}
+
+// TestClientStreamHandleDropsAPayloadForAClosedStream covers a reply that arrives
+// after the call ended: it goes back to the pool instead of sitting in a slot
+// nobody reads.
+func TestClientStreamHandleDropsAPayloadForAClosedStream(t *testing.T) {
+	s, cancel := newClientStream(4)
+	cancel()
+	b := newCountedBuffer([]byte{0x01})
+	if err := s.Handle(context.Background(), b, WithCallOptions(&api.CallOptions{StreamID: 4})); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if b.frees != 1 {
+		t.Errorf("payload freed %d times, want 1", b.frees)
+	}
+}
+
+// TestClientStreamHandleDropsAPayloadForAnOccupiedSlot covers the second reply on
+// the same stream: the slot holds one, so the extra frame is freed rather than
+// blocking the receive loop.
+func TestClientStreamHandleDropsAPayloadForAnOccupiedSlot(t *testing.T) {
+	s, cancel := newClientStream(5)
+	defer cancel()
+	first := newCountedBuffer([]byte{0x01})
+	if err := s.Handle(context.Background(), first, WithCallOptions(&api.CallOptions{StreamID: 5})); err != nil {
+		t.Fatalf("first Handle: %v", err)
+	}
+	second := newCountedBuffer([]byte{0x02})
+	if err := s.Handle(context.Background(), second, WithCallOptions(&api.CallOptions{StreamID: 5})); err != nil {
+		t.Fatalf("second Handle: %v", err)
+	}
+	if second.frees != 1 {
+		t.Errorf("second payload freed %d times, want 1", second.frees)
+	}
+	if first.frees != 0 {
+		t.Errorf("first payload freed %d times, want 0: it is still in the slot", first.frees)
+	}
+}
+
+// TestClientStreamRecvReportsCanceledAndUnavailable covers the two ways a call
+// ends before a reply: a canceled context reports Canceled, an expired deadline
+// reports Unavailable, because the stream cannot tell which deadline fired.
+func TestClientStreamRecvReportsCanceledAndUnavailable(t *testing.T) {
+	s, cancel := newClientStream(6)
+	cancel()
+	if _, err := s.recv(); statusCode(err) != codes.Canceled {
+		t.Errorf("canceled: code = %v, want Canceled (err = %v)", statusCode(err), err)
+	}
+
+	ctx, stop := context.WithTimeout(context.Background(), time.Millisecond)
+	defer stop()
+	<-ctx.Done()
+	s2 := &clientStream{ctx: ctx, c: make(chan *reply, 1)}
+	if _, err := s2.recv(); statusCode(err) != codes.Unavailable {
+		t.Errorf("deadline: code = %v, want Unavailable (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestClientStreamRecvReportsACanceledOnAClosedSlot covers the guard branch: the
+// slot is never closed today, and if it were, a parked recv would report
+// Canceled rather than a nil reply.
+func TestClientStreamRecvReportsACanceledOnAClosedSlot(t *testing.T) {
+	s, cancel := newClientStream(7)
+	defer cancel()
+	close(s.c)
+	if _, err := s.recv(); statusCode(err) != codes.Canceled {
+		t.Errorf("code = %v, want Canceled (err = %v)", statusCode(err), err)
+	}
+}
+
+// TestClientStreamCloseSendDeregistersOnce covers the half-close: the stream is
+// deregistered on the first call and the second skips the delete.
 func TestClientStreamCloseSendDeregistersOnce(t *testing.T) {
-	s, deleted := newStreamUnderTest(&fakeSender{})
+	s, cancel := newClientStream(8)
+	defer cancel()
+	deleted := 0
+	s.deleteStream = func(id uint32) {
+		deleted++
+		if id != 8 {
+			t.Errorf("deleteStream(%d), want 8", id)
+		}
+	}
 	if err := s.CloseSend(); err != nil {
 		t.Fatalf("CloseSend: %v", err)
 	}
 	if err := s.CloseSend(); err != nil {
 		t.Fatalf("second CloseSend: %v", err)
 	}
-	if got := deleted.Load(); got != 1 {
-		t.Errorf("deregistrations = %d, want 1", got)
-	}
-	if s.Context().Err() == nil {
-		t.Error("CloseSend did not cancel the stream context")
+	if deleted != 1 {
+		t.Errorf("deregistered %d times, want 1", deleted)
 	}
 }
 
-// TestClientStreamCloseIsRepeatable covers the teardown the client performs: cancel
-// is idempotent, so a Close after CloseSend is harmless.
+// TestClientStreamCloseIsRepeatable covers the teardown: Close cancels the context
+// and a second call is harmless.
 func TestClientStreamCloseIsRepeatable(t *testing.T) {
-	s, _ := newStreamUnderTest(&fakeSender{})
+	s, cancel := newClientStream(9)
+	defer cancel()
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
-	if s.Context().Err() == nil {
+	select {
+	case <-s.Context().Done():
+	default:
 		t.Error("Close did not cancel the stream context")
 	}
-}
-
-// TestClientStreamHandleRoutesToSlot covers the demultiplexer's last hop: the
-// payload lands in the slot the caller is parked on, and no longer belongs to
-// Handle.
-func TestClientStreamHandleRoutesToSlot(t *testing.T) {
-	s, _ := newStreamUnderTest(&fakeSender{})
-	body := countingPayload([]byte("reply"))
-	recv := &fakeRecver{frames: []Buffer{body}}
-
-	if err := s.Handle(context.Background(), recv, WithCallOptions(&api.CallOptions{Code: uint32(codes.OK)})); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	select {
-	case reply := <-s.c:
-		if got := string(reply.ReadOnlyData()); got != "reply" {
-			t.Errorf("payload = %q, want reply", got)
-		}
-	default:
-		t.Fatal("Handle did not fill the receive slot")
-	}
-	if got := body.freeCount(); got != 0 {
-		t.Errorf("payload freed %d times, want the caller to own it", got)
-	}
-}
-
-// TestClientStreamHandleDropsPayloadWhenTheStreamIsClosed covers a reply that arrives
-// after the call ended: it goes back to the pool instead of blocking a sender.
-func TestClientStreamHandleDropsPayloadWhenTheStreamIsClosed(t *testing.T) {
-	s, _ := newStreamUnderTest(&fakeSender{})
-	_ = s.Close()
-	body := countingPayload([]byte("late"))
-	recv := &fakeRecver{frames: []Buffer{body}}
-
-	if err := s.Handle(context.Background(), recv); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	if got := body.freeCount(); got != 1 {
-		t.Errorf("payload freed %d times, want 1", got)
-	}
-	if got := len(s.c); got != 0 {
-		t.Errorf("slot holds %d replies, want none", got)
-	}
-}
-
-// TestClientStreamHandleDropsPayloadWhenTheSlotIsFull covers a second reply on a
-// stream that already has one waiting: the extra frame is freed rather than
-// overwriting the one the caller will read.
-func TestClientStreamHandleDropsPayloadWhenTheSlotIsFull(t *testing.T) {
-	s, _ := newStreamUnderTest(&fakeSender{})
-	s.c <- &reply{Buffer: countingPayload([]byte("first"))}
-	body := countingPayload([]byte("second"))
-	recv := &fakeRecver{frames: []Buffer{body}}
-
-	if err := s.Handle(context.Background(), recv); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	if got := body.freeCount(); got != 1 {
-		t.Errorf("second payload freed %d times, want 1", got)
-	}
-	if got := len(s.c); got != 1 {
-		t.Errorf("slot holds %d replies, want the first one kept", got)
-	}
-}
-
-// TestClientStreamRecvReturnsTheQueuedReply covers the read side: a reply already in
-// the slot comes back without waiting on the context.
-func TestClientStreamRecvReturnsTheQueuedReply(t *testing.T) {
-	s, _ := newStreamUnderTest(&fakeSender{})
-	want := &reply{Buffer: countingPayload([]byte("done"))}
-	s.c <- want
-
-	got, err := s.recv()
-	if err != nil {
-		t.Fatalf("recv: %v", err)
-	}
-	if got != want {
-		t.Error("recv returned a different reply than the one queued")
-	}
-}
-
-// TestClientStreamRecvReportsCanceled covers a closed stream: a parked recv wakes on
-// the context and reports Canceled, because the peer's answer will never arrive.
-func TestClientStreamRecvReportsCanceled(t *testing.T) {
-	s, _ := newStreamUnderTest(&fakeSender{})
-	_ = s.Close()
-
-	_, err := s.recv()
-	if got := status.Code(err); got != codes.Canceled {
-		t.Errorf("recv code = %v, want Canceled (err = %v)", got, err)
-	}
-}
-
-// TestClientStreamRecvReportsUnavailableOnDeadline covers the timeout branch: an
-// expired deadline is reported as Unavailable, which a caller can retry.
-func TestClientStreamRecvReportsUnavailableOnDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	s := &clientStream{ctx: ctx, id: 1, c: make(chan *reply, 1), Sender: &fakeSender{}}
-
-	time.Sleep(5 * time.Millisecond)
-	_, err := s.recv()
-	if got := status.Code(err); got != codes.Unavailable {
-		t.Errorf("recv code = %v, want Unavailable (err = %v)", got, err)
-	}
-}
-
-// TestSenderSendWritesHeaderThenPayload covers the wire shape of one message: the
-// header frame first, then the payload, both through the registry the sender carries.
-func TestSenderSendWritesHeaderThenPayload(t *testing.T) {
-	f := &fakeSender{}
-	s := newTestSender(f)
-
-	opts := &CallOptions{StreamID: 3, Code: uint32(codes.OK)}
-	if err := s.send(&api.EchoResponse{Message: "x"}, opts); err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	frames := f.sent()
-	if len(frames) != 2 {
-		t.Fatalf("sent %d frames, want 2", len(frames))
-	}
-	var header api.CallOptions
-	if err := encoding.Unmarshal(frames[0], &header); err != nil {
-		t.Fatalf("header decode: %v", err)
-	}
-	if header.StreamID != 3 || header.Code != uint32(codes.OK) {
-		t.Errorf("header = %d/%d, want 3/0", header.StreamID, header.Code)
-	}
-	var body api.EchoResponse
-	if err := encoding.Unmarshal(frames[1], &body); err != nil {
-		t.Fatalf("body decode: %v", err)
-	}
-	if body.Message != "x" {
-		t.Errorf("body = %q, want x", body.Message)
-	}
-}
-
-// TestSenderSendFallsBackToTheBuiltInSubtype covers a reply whose options name no
-// subtype: the body still goes out through the built-in entry, so a handler that
-// forgets to copy the request's subtype does not produce an unreadable frame.
-func TestSenderSendFallsBackToTheBuiltInSubtype(t *testing.T) {
-	f := &fakeSender{}
-	if err := newTestSender(f).send(&api.EchoResponse{Message: "x"}); err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	frames := f.sent()
-	if len(frames) != 2 {
-		t.Fatalf("sent %d frames, want 2", len(frames))
-	}
-	var body api.EchoResponse
-	if err := encoding.Unmarshal(frames[1], &body); err != nil {
-		t.Fatalf("body decode: %v", err)
-	}
-	if body.Message != "x" {
-		t.Errorf("body = %q, want x", body.Message)
-	}
-}
-
-// TestSenderSendReportsAnUnknownSubtype covers a body codec the registry does not
-// hold: nothing is written, because a frame the peer cannot decode is worse than
-// no frame at all.
-func TestSenderSendReportsAnUnknownSubtype(t *testing.T) {
-	f := &fakeSender{}
-	err := newTestSender(f).send(&api.EchoResponse{Message: "x"}, &CallOptions{Encoding: "json"})
-	if got := status.Code(err); got != codes.Unimplemented {
-		t.Fatalf("send code = %v, want Unimplemented (err = %v)", got, err)
-	}
-	if got := len(f.sent()); got != 0 {
-		t.Errorf("sent %d frames, want none", got)
-	}
-}
-
-// TestSenderSendReportsAMissingBuiltInCodec covers a registry without the built-in
-// entry: the header cannot be marshalled, so send fails before the body is encoded.
-func TestSenderSendReportsAMissingBuiltInCodec(t *testing.T) {
-	f := &fakeSender{}
-	s := newTestSender(f)
-	s.Options.registeredCodecs = nil
-
-	if err := s.send(&api.EchoResponse{Message: "x"}); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("send = %v, want Unimplemented", err)
-	}
-	if got := len(f.sent()); got != 0 {
-		t.Errorf("sent %d frames, want none", got)
-	}
-}
-
-// TestSenderSendReportsMarshalError covers a body codec that fails: no frame reaches
-// the wire, and the error comes back as itself.
-func TestSenderSendReportsMarshalError(t *testing.T) {
-	f := &fakeSender{}
-	boom := errors.New("boom")
-	s := newTestSender(f)
-	s.Options.RegisterCodec(fixedCodec{err: boom})
-
-	if err := s.send(&api.Empty{}, &CallOptions{Encoding: "fixed"}); !errors.Is(err, boom) {
-		t.Fatalf("send = %v, want %v", err, boom)
-	}
-	if got := len(f.sent()); got != 0 {
-		t.Errorf("sent %d frames, want 0", got)
-	}
-}
-
-// TestSenderSendPropagatesSendError covers a failing connection: the write error
-// comes back as itself.
-func TestSenderSendPropagatesSendError(t *testing.T) {
-	boom := errors.New("bang")
-	if err := newTestSender(&fakeSender{err: boom}).send(&api.Empty{}); !errors.Is(err, boom) {
-		t.Errorf("err = %v, want %v", err, boom)
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }

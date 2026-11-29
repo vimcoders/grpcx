@@ -69,7 +69,7 @@ func (c defaultCodec) Unmarshal(b Buffer, v any) error {
 // emptyCodec adapts any encoding.Codec to Codec without special-casing proto.
 // Every value, proto.Message included, goes through the embedded codec, and the
 // result is always an emptyBuffer. Two entries use it: the built-in one
-// generateDefaultCodec builds while batching is on, and every codec a caller
+// defaultCodec builds while batching is on, and every codec a caller
 // registers. Either way a frame queued in the pending batch can never be handed
 // back to the pool before the flush has written it.
 type emptyCodec struct {

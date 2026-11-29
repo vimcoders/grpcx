@@ -66,7 +66,7 @@ type CallOptions struct {
 	Code           uint32                 `protobuf:"varint,5,opt,name=Code,proto3" json:"Code,omitempty"`
 	Desc           string                 `protobuf:"bytes,6,opt,name=Desc,proto3" json:"Desc,omitempty"`
 	StreamID       uint32                 `protobuf:"varint,7,opt,name=StreamID,proto3" json:"StreamID,omitempty"`
-	Encoding       string                 `protobuf:"bytes,8,opt,name=Encoding,proto3" json:"Encoding,omitempty"`
+	EncodingName   string                 `protobuf:"bytes,8,opt,name=EncodingName,proto3" json:"EncodingName,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -150,9 +150,9 @@ func (x *CallOptions) GetStreamID() uint32 {
 	return 0
 }
 
-func (x *CallOptions) GetEncoding() string {
+func (x *CallOptions) GetEncodingName() string {
 	if x != nil {
-		return x.Encoding
+		return x.EncodingName
 	}
 	return ""
 }
@@ -162,7 +162,7 @@ var File_api_proto protoreflect.FileDescriptor
 const file_api_proto_rawDesc = "" +
 	"\n" +
 	"\tapi.proto\x12\x03api\"\a\n" +
-	"\x05Empty\"\xe7\x01\n" +
+	"\x05Empty\"\xef\x01\n" +
 	"\vCallOptions\x12\x18\n" +
 	"\aService\x18\x01 \x01(\tR\aService\x12&\n" +
 	"\x0eFullMethodName\x18\x02 \x01(\tR\x0eFullMethodName\x12\x18\n" +
@@ -170,8 +170,8 @@ const file_api_proto_rawDesc = "" +
 	"\tMetadatas\x18\x04 \x03(\tR\tMetadatas\x12\x12\n" +
 	"\x04Code\x18\x05 \x01(\rR\x04Code\x12\x12\n" +
 	"\x04Desc\x18\x06 \x01(\tR\x04Desc\x12\x1a\n" +
-	"\bStreamID\x18\a \x01(\rR\bStreamID\x12\x1a\n" +
-	"\bEncoding\x18\b \x01(\tR\bEncodingB\bZ\x06./;apib\x06proto3"
+	"\bStreamID\x18\a \x01(\rR\bStreamID\x12\"\n" +
+	"\fEncodingName\x18\b \x01(\tR\fEncodingNameB\bZ\x06./;apib\x06proto3"
 
 var (
 	file_api_proto_rawDescOnce sync.Once

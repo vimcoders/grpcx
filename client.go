@@ -36,14 +36,19 @@ type ClientConnInterface interface {
 // Option configures a client before it dials.
 type Option func(c *client)
 
-// WithCodec forwards transport.WithCodec, which stores the codec in the
-// transport options. The transport derives its Codec from it, so the effect
-// depends on the batching threshold: with batching off, a proto.Message body and
-// the request header are marshalled by protobuf into a pool buffer and decoded
-// by protobuf, while the codec given here handles non-proto values in both
-// directions. With batching on, every value goes to the codec. A nil codec is
-// stored as given, so a value that reaches it panics on the call through the nil
-// interface.
+// WithCodec forwards transport.WithCodec, which appends the codec to the
+// transport registry under its own Name(), wrapped so it never hands out bytes
+// from the frame pool. A client resolves codecs by the built-in name only: Invoke
+// and RoundTrip marshal the body and the request header through the first
+// registry entry named encoding.Name, so a codec registered under any other name
+// is never used on the client side, while the server consults it for a request
+// whose header names that subtype and, under encoding.Name, for every reply
+// header it writes. Registering a codec as "proto" therefore
+// replaces the built-in body and request-header format for outgoing calls while
+// the receive loop still decodes reply headers with the built-in protobuf codec,
+// so register under encoding.Name only when the wire format stays protobuf. A
+// nil codec is stored as given, so a value that reaches it panics on the call
+// through the nil interface.
 func WithCodec(codec encoding.Codec) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithCodec(codec))

@@ -32,12 +32,14 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// reply is one response frame as it comes off the wire: the header options and
-// the payload together, because the caller needs the status and the bytes at
-// the same point. Buffer is embedded so Free and ReadOnlyData reach whoever
-// takes the frame out of the receive slot.
+// reply is one response frame as it comes off the wire: the call options that
+// carry the status and the payload buffer, kept together because the caller
+// needs both at the same point. CallOptions holds the options the dispatcher
+// passed in, which RoundTrip folds into the reply header to read the code out.
+// Buffer is embedded so Free and ReadOnlyData reach whoever takes the frame out
+// of the receive slot.
 type reply struct {
-	CallOption
+	CallOptions []CallOption
 	Buffer
 }
 
@@ -80,9 +82,9 @@ func (s *clientStream) CloseSend() error {
 
 // Close cancels the stream context, waking any pending recv through its
 // context branch. The cancel is idempotent, so a repeated Close is harmless.
-// The receive slot is left open: a reply that arrives after Close lands in the
-// slot instead of panicking a sender, so Handle stays safe whenever the call
-// is torn down.
+// The receive slot is never closed and never read again: Handle checks the
+// stream context before it parks a reply, so a torn-down call hands the payload
+// back to the pool instead of leaving it in a slot no one will read.
 func (s *clientStream) Close() error {
 	if s.cancel != nil {
 		s.cancel()
@@ -95,34 +97,28 @@ func (s *clientStream) Context() context.Context {
 	return s.ctx
 }
 
-// Handle reads the response payload frame off the connection and hands it to
-// the caller waiting in recv through the receive slot.
+// Handle receives the response payload the connection already read and hands it
+// to the caller waiting in recv through the receive slot, tagged with the call
+// options the dispatcher decoded from the header frame.
+//
+// The ctx parameter is accepted for the Handler shape and not used: the stream's
+// own context is what decides whether the call still wants a reply, and that is
+// the one this method reads.
 //
 // A call that has already ended — the stream context is done — drops the
 // payload back to the pool, and so does an occupied slot: neither would ever
 // be read.
-func (s *clientStream) Handle(ctx context.Context, recv Recver, opts ...CallOption) error {
-	var opt api.CallOptions
-	for _, o := range opts {
-		o.apply(&opt)
-	}
-	p, err := recv.Recv()
-	if err != nil {
-		return err
-	}
-	response := &reply{
-		CallOption: WithCallOptions(&opt),
-		Buffer:     p,
-	}
+func (s *clientStream) Handle(ctx context.Context, b Buffer, opts ...CallOption) error {
 	if s.ctx.Err() != nil {
-		defer p.Free()
+		b.Free()
 		return s.Close()
 	}
+	reply := &reply{CallOptions: opts, Buffer: b}
 	select {
-	case s.c <- response:
+	case s.c <- reply:
 		return nil
 	default:
-		defer p.Free()
+		b.Free()
 		return s.Close()
 	}
 }
@@ -180,14 +176,15 @@ func (c *CallOptions) apply(opts *api.CallOptions) {
 	opts.Desc = cmp.Or(c.Desc, opts.Desc)
 	opts.Metadatas = append(opts.Metadatas, c.Metadatas...)
 	opts.StreamID = cmp.Or(opts.StreamID, c.StreamID)
-	opts.Encoding = cmp.Or(c.Encoding, opts.Encoding)
+	opts.EncodingName = cmp.Or(c.EncodingName, opts.EncodingName)
 }
 
 // decodeCallOptions reads the request header frame off recv and returns the
-// header the wire actually carried. The header is decoded with the built-in
-// codec of package encoding, not with the codec message bodies use. Callers
-// use it for dispatch and hand it to WithCallOptions when the handler should
-// see the same metadata and deadline.
+// header the wire actually carried. The header is decoded with the codec the
+// caller hands in, which both sides set to the built-in protobuf defaultCodec:
+// a header is always protobuf, and the subtype's entry only applies to the body.
+// Callers use it for dispatch and hand it to WithCallOptions when the handler
+// should see the same metadata and deadline.
 func decodeCallOptions(recv Recver, codec Codec) (*api.CallOptions, error) {
 	p, err := recv.Recv()
 	if err != nil {
@@ -203,9 +200,9 @@ func decodeCallOptions(recv Recver, codec Codec) (*api.CallOptions, error) {
 
 // WithCallOptions turns an already decoded request header into a CallOption,
 // so the handler sees the call it was dispatched from without re-parsing the
-// frame. Every field is copied, Encoding included: it is the content-subtype the
-// peer named, and a reply that does not repeat it would be encoded in a format
-// the peer never asked for.
+// frame. Every field is copied, EncodingName included: it is the content-subtype
+// the peer named, and a reply that does not repeat it would be encoded in a
+// format the peer never asked for.
 func WithCallOptions(readonly *api.CallOptions) CallOption {
 	return &CallOptions{
 		FullMethodName: readonly.FullMethodName,
@@ -215,17 +212,16 @@ func WithCallOptions(readonly *api.CallOptions) CallOption {
 		Code:           readonly.Code,
 		Desc:           readonly.Desc,
 		StreamID:       readonly.StreamID,
-		Encoding:       readonly.Encoding,
+		EncodingName:   readonly.EncodingName,
 	}
 }
 
-// defaultMethodHandler is the server-side view of one unary request: the sender
-// it replies through, the codec registry and the timeout ceiling it inherits by
-// embedding Options, the service implementation and the method handler resolved
-// from the descriptor, plus the interceptor to run. The channel's other settings
-// stay on the channel, not on a single call; the codec the channel once carried is
-// no longer read, because the codec for this call comes from the registry and the
-// request header's content-subtype.
+// defaultMethodHandler is the server-side view of one unary request: the codec
+// registry and the timeout ceiling it inherits by embedding Options, the service
+// implementation, the method handler resolved from the descriptor, and the
+// interceptor to run. The channel's other settings stay on the channel, not on a
+// single call; the codec for this call comes from the registry and the request
+// header's content-subtype.
 //
 // A unary request is a single payload already off the wire, so the handler is
 // called through grpc.MethodHandler with a decode function instead of a
@@ -239,21 +235,23 @@ type defaultMethodHandler struct {
 	Handler  grpc.MethodHandler
 }
 
-// Handle consumes the request payload, applies the call metadata and the
-// deadline, runs the unary interceptor chain over the generated method handler
-// and writes the reply back as a header frame and a payload frame.
+// Handle decodes the request payload, applies the call metadata and the
+// deadline, and returns the handler's reply to the dispatcher, which writes it
+// back as a header frame and a payload frame. The payload buffer belongs to the
+// caller: Handle reads it through dec and never frees it.
 //
 // The deadline is the first non-zero of the header timeout, WithServerTimeout
 // and defaultTimeout, capped at defaultTimeout: a header that names a timeout
 // wins over the option, and the option can only tighten the ceiling. The codec
 // for this call is resolved from the header's content-subtype, so a request
-// naming a subtype the server does not have ends before the payload is decoded:
-// the frame is still read and freed to keep the connection aligned, and the
-// call returns that lookup error.
-// Malformed metadata is answered with codes.InvalidArgument without tearing the
-// connection down; a handler error is reported in the response header's status
-// code the same way, and a panic is recovered with codes.Internal.
-func (d *defaultMethodHandler) Handle(ctx context.Context, recv Recver, opts ...CallOption) (reply any, err error) {
+// naming a subtype the server does not have fails before the payload is decoded.
+// A handler that ran past its context is not allowed to claim success: the call
+// reports DeadlineExceeded instead of the reply it produced.
+//
+// Malformed metadata is answered with codes.InvalidArgument; a handler error is
+// returned as itself and turned into the response header's status code by the
+// dispatcher; a panic is recovered with codes.Internal.
+func (d *defaultMethodHandler) Handle(ctx context.Context, b Buffer, opts ...CallOption) (reply any, err error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this
@@ -263,11 +261,6 @@ func (d *defaultMethodHandler) Handle(ctx context.Context, recv Recver, opts ...
 			reply, err = nil, status.Error(codes.Internal, fmt.Sprintf("recover: %v", r))
 		}
 	}()
-	p, err := recv.Recv()
-	if err != nil {
-		return nil, err
-	}
-	defer p.Free()
 	var opt api.CallOptions
 	for _, v := range opts {
 		v.apply(&opt)
@@ -282,12 +275,19 @@ func (d *defaultMethodHandler) Handle(ctx context.Context, recv Recver, opts ...
 	// A header that names no content-subtype resolves to the built-in entry, the
 	// same fallback sender.send applies to the reply, so a request and its answer
 	// never disagree about the format.
-	codec, err := d.GetCodec(cmp.Or(opt.Encoding, encoding.Name))
+	codec, err := d.GetCodec(cmp.Or(opt.EncodingName, encoding.Name))
 	if err != nil {
 		return nil, err
 	}
-	dec := func(in any) error { return codec.Unmarshal(p, in) }
-	return d.Handler(d.imp, timeoutCtx, dec, d.unaryInt)
+	dec := func(in any) error { return codec.Unmarshal(b, in) }
+	res, err := d.Handler(d.imp, timeoutCtx, dec, d.unaryInt)
+	if err != nil {
+		return nil, err
+	}
+	if timeoutCtx.Err() != nil {
+		return nil, status.Error(codes.DeadlineExceeded, timeoutCtx.Err().Error())
+	}
+	return res, nil
 }
 
 // sender writes one message onto the connection as a pair of frames: the
@@ -302,10 +302,18 @@ type sender struct {
 // send writes m as two frames: the call options as the header, then m as the
 // payload, in that order, so the peer stays on a frame boundary. The header goes
 // through the entry named encoding.Name — the frame that announces the body's
-// subtype cannot itself depend on that answer — and the body through the entry the
-// merged subtype selects, defaulting to the built-in one when the options name
-// none. Both frames are freed when send returns. The stream id travels inside
-// opts; a zero id there leaves the frame unroutable.
+// subtype cannot itself depend on that answer — and the body through the entry
+// named by the merged options. Both frames are freed when send returns. The
+// stream id travels inside opts; a zero id there leaves the frame unroutable.
+//
+// The subtype is not defaulted here: the server interceptor replaces an empty
+// request subtype with encoding.Name before building the reply options. A direct
+// call with an empty or unregistered subtype fails with Unimplemented before
+// anything is written; the error travels back to the dispatcher, which ends the
+// connection.
+//
+// m must be a value the body codec accepts. Nil is not one: the built-in entry
+// answers Unimplemented for it, again with nothing written.
 //
 // Freeing on return is only safe when the resolved codec hands out unpooled bytes,
 // so the body codec must never be the pooled one: under batching the registry's
@@ -321,7 +329,7 @@ func (s *sender) send(m any, opts ...CallOption) error {
 	if err != nil {
 		return err
 	}
-	codec, err := s.GetCodec(cmp.Or(opt.Encoding, encoding.Name))
+	codec, err := s.GetCodec(opt.EncodingName)
 	if err != nil {
 		return err
 	}

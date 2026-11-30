@@ -179,14 +179,14 @@ func (c *CallOptions) apply(opts *api.CallOptions) {
 	opts.EncodingName = cmp.Or(c.EncodingName, opts.EncodingName)
 }
 
-// Apply merges opts into opt in the order given, with the same rules apply
-// follows for a single option: a non-zero field overrides what an earlier one
-// put there, Metadatas accumulate, and StreamID only fills an empty slot. It
-// substitutes no default, so the header still shows that a call named no
-// timeout or encoding, and the call site folds in its own deadline.
-func Apply(opt *api.CallOptions, opts ...CallOption) {
+// MergeCallOptions merges opts into opt in the order given, using the same rules
+// (*CallOptions).apply follows for a single option: a non-zero field overrides
+// what an earlier one put there, Metadatas accumulate, and StreamID only fills an
+// empty slot. It substitutes no default, so the header still shows that a call
+// named no timeout or encoding, and the call site folds in its own deadline.
+func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	for _, o := range opts {
-		o.apply(opt)
+		o.apply(dest)
 	}
 }
 

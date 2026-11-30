@@ -256,12 +256,12 @@ func TestNewStreamIsUnimplemented(t *testing.T) {
 	}
 }
 
-// TestApplyMergesCallOptionsInOrder covers the framed header builder: a later
-// option overrides an earlier one, Metadatas accumulate, and StreamID only fills
-// an empty slot.
-func TestApplyMergesCallOptionsInOrder(t *testing.T) {
+// TestMergeCallOptionsInOrder covers the framed header builder: a later option
+// overrides an earlier one, Metadatas accumulate, and StreamID only fills an
+// empty slot.
+func TestMergeCallOptionsInOrder(t *testing.T) {
 	var opt api.CallOptions
-	Apply(&opt,
+	MergeCallOptions(&opt,
 		&CallOptions{FullMethodName: "/api.EchoService/Echo", Metadatas: []string{"a", "1"}},
 		&CallOptions{FullMethodName: "/api.PingService/Ping", Metadatas: []string{"b", "2"}},
 	)
@@ -273,18 +273,18 @@ func TestApplyMergesCallOptionsInOrder(t *testing.T) {
 	}
 
 	streamed := api.CallOptions{StreamID: 7}
-	Apply(&streamed, &CallOptions{StreamID: 9})
+	MergeCallOptions(&streamed, &CallOptions{StreamID: 9})
 	if streamed.StreamID != 7 {
 		t.Errorf("StreamID = %d, want the header's own 7", streamed.StreamID)
 	}
 }
 
-// TestApplySubstitutesNoDefault covers the merge rule: an option that names
-// nothing leaves the header empty, so the call site still sees that no timeout
-// or encoding was asked for.
-func TestApplySubstitutesNoDefault(t *testing.T) {
+// TestMergeCallOptionsSubstitutesNoDefault covers the merge rule: an option that
+// names nothing leaves the header empty, so the call site still sees that no
+// timeout or encoding was asked for.
+func TestMergeCallOptionsSubstitutesNoDefault(t *testing.T) {
 	var opt api.CallOptions
-	Apply(&opt, &CallOptions{})
+	MergeCallOptions(&opt, &CallOptions{})
 	if opt.Timeout != 0 {
 		t.Errorf("Timeout = %d, want 0", opt.Timeout)
 	}

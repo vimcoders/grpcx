@@ -117,6 +117,37 @@ func TestRoundTripPropagatesTheRouteError(t *testing.T) {
 	}
 }
 
+// TestRoundTripFallsBackToABareMethodName covers the alias form: a call that
+// names only the method still reaches the route that declares it.
+func TestRoundTripFallsBackToABareMethodName(t *testing.T) {
+	c, a, b := twoRoutes()
+	opt := &grpcx.CallOptions{FullMethodName: "Ping"}
+	if _, err := c.RoundTrip(context.Background(), []byte("x"), opt); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if b.rtCalls != 1 || a.rtCalls != 0 {
+		t.Errorf("round trips a=%d b=%d, want a=0 b=1", a.rtCalls, b.rtCalls)
+	}
+}
+
+// TestRoundTripBareNameResolvesByRegistrationOrder covers the ambiguity: two
+// services declare the same method, so the bare name reaches the first route
+// registered and the later one is never consulted.
+func TestRoundTripBareNameResolvesByRegistrationOrder(t *testing.T) {
+	first, second := &fakeConn{}, &fakeConn{}
+	c := &Client{desc: []ServiceDesc{
+		{ServiceDesc: service("api.EchoService", "Echo"), ClientConnInterface: first},
+		{ServiceDesc: service("api.PingService", "Echo"), ClientConnInterface: second},
+	}}
+	opt := &grpcx.CallOptions{FullMethodName: "Echo"}
+	if _, err := c.RoundTrip(context.Background(), nil, opt); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if first.rtCalls != 1 || second.rtCalls != 0 {
+		t.Errorf("round trips first=%d second=%d, want first=1 second=0", first.rtCalls, second.rtCalls)
+	}
+}
+
 // TestInvokeRoutesByMethodName covers the unary path: the route owning the
 // method receives it under the caller's method name.
 func TestInvokeRoutesByMethodName(t *testing.T) {
@@ -152,6 +183,18 @@ func TestInvokeReportsUnimplementedForAnUnknownMethod(t *testing.T) {
 	}
 	if len(a.invoked) != 0 {
 		t.Errorf("unknown method reached a route: %v", a.invoked)
+	}
+}
+
+// TestInvokeRequiresTheCanonicalForm covers the asymmetry with RoundTrip: the
+// bare name that the framed path accepts never matches on the unary path.
+func TestInvokeRequiresTheCanonicalForm(t *testing.T) {
+	c, a, _ := twoRoutes()
+	if err := c.Invoke(context.Background(), "Echo", nil, nil); status.Code(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented", status.Code(err))
+	}
+	if len(a.invoked) != 0 {
+		t.Errorf("bare name reached a route: %v", a.invoked)
 	}
 }
 

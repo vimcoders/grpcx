@@ -27,14 +27,14 @@ type CallOptions = transport.CallOptions
 // right to free it.
 type Buffer = transport.Buffer
 
-// Apply merges opts into opt in the order given, so a framed call can build its
+// MergeCallOptions merges opts into opt in the order given, so a framed call can build its
 // header from the same CallOption values a unary call takes. The merge is the
 // transport's: each non-zero field of an option overrides what an earlier one
 // put there, Metadatas accumulate, and StreamID only fills an empty slot, so a
 // header that already carries an id keeps it. opt is filled as given: no
 // default timeout or encoding is substituted here.
-func Apply(opt *api.CallOptions, opts ...CallOption) {
-	transport.Apply(opt, opts...)
+func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
+	transport.MergeCallOptions(dest, opts...)
 }
 
 // ClientConnInterface is the client-side connection: unary and framed calls

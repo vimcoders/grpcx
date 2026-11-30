@@ -65,14 +65,25 @@ func (c *Client) RegisterService(endpoint string, sd grpc.ServiceDesc, opts ...O
 
 // RoundTrip forwards a framed call to the route whose descriptor declares the
 // method named in the call options. The options are merged before matching, so
-// a FullMethodName set by any CallOption counts. A call that names no method,
-// and one no route declares, are both reported as Unimplemented.
+// a FullMethodName set by any CallOption counts. Matching tries the canonical
+// "/service/method" form first and then falls back to a bare method name: when
+// the call names only the method, the first route that declares it wins, so two
+// services sharing a method name resolve by registration order. A call that names
+// no method, and one no route declares, are both reported as Unimplemented.
 func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
 	var opt api.CallOptions
-	grpcx.Apply(&opt, opts...)
+	grpcx.MergeCallOptions(&opt, opts...)
 	for _, v := range c.desc {
 		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
 			return path.Join("/", v.ServiceName, e.MethodName) == opt.FullMethodName
+		}); !ok {
+			continue
+		}
+		return v.RoundTrip(ctx, b, opts...)
+	}
+	for _, v := range c.desc {
+		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
+			return e.MethodName == opt.FullMethodName
 		}); !ok {
 			continue
 		}
@@ -82,7 +93,9 @@ func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 }
 
 // Invoke forwards a unary call to the route whose descriptor declares
-// fullMethodName. A method no route declares is reported as Unimplemented, the
+// fullMethodName, which must be the canonical "/service/method" form: unlike
+// RoundTrip there is no bare-method fallback, so a name without a service prefix
+// never matches. A method no route declares is reported as Unimplemented, the
 // same way RoundTrip reports a framed miss.
 func (c *Client) Invoke(ctx context.Context, fullMethodName string, req any, reply any, opts ...grpc.CallOption) error {
 	for _, v := range c.desc {

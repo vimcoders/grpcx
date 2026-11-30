@@ -7,6 +7,7 @@ import (
 
 	"github.com/vimcoders/grpcx/balancer"
 	"github.com/vimcoders/grpcx/encoding"
+	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -18,12 +19,23 @@ import (
 type CallOption = transport.CallOption
 
 // CallOptions is transport.CallOptions, the value a caller builds to carry the
-// method name, the metadata pairs and the timeout of a framed call.
+// method name, the service, the metadata pairs, the timeout, the stream id and
+// the encoding name of a framed call.
 type CallOptions = transport.CallOptions
 
 // Buffer is transport.Buffer, the frame payload RoundTrip hands back and the
 // right to free it.
 type Buffer = transport.Buffer
+
+// Apply merges opts into opt in the order given, so a framed call can build its
+// header from the same CallOption values a unary call takes. The merge is the
+// transport's: each non-zero field of an option overrides what an earlier one
+// put there, Metadatas accumulate, and StreamID only fills an empty slot, so a
+// header that already carries an id keeps it. opt is filled as given: no
+// default timeout or encoding is substituted here.
+func Apply(opt *api.CallOptions, opts ...CallOption) {
+	transport.Apply(opt, opts...)
+}
 
 // ClientConnInterface is the client-side connection: unary and framed calls
 // plus Close.
@@ -56,7 +68,7 @@ func WithCodec(codec encoding.Codec) Option {
 }
 
 // WithUnaryClientInterceptor wraps every unary call with i. The default
-// interceptor picks a backend from the balancer and forwards the call to it.
+// interceptor hands the call to the connection Invoke passes it.
 func WithUnaryClientInterceptor(i UnaryClientInterceptor) Option {
 	return func(c *client) {
 		c.unaryInt = i
@@ -110,12 +122,8 @@ type client struct {
 // caller's ctx and keeps the resulting picker.
 func DialContext(ctx context.Context, endpoint string, opts ...Option) (ClientConnInterface, error) {
 	c := client{
-		unaryInt: func(ctx context.Context, method string, req, reply any, balance balancer.Picker, opts ...grpc.CallOption) error {
-			rt, err := balance.Pick(ctx, balancer.PickInfo{FullMethodName: method})
-			if err != nil {
-				return err
-			}
-			return rt.Invoke(ctx, method, req, reply, opts...)
+		unaryInt: func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+			return invoke.Invoke(ctx, method, req, reply, opts...)
 		},
 	}
 	for _, o := range opts {
@@ -136,7 +144,11 @@ func Dial(endpoint string, opts ...Option) (ClientConnInterface, error) {
 
 // Invoke performs one unary call through the unary client interceptor.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, opts ...grpc.CallOption) error {
-	if err := c.unaryInt(ctx, method, req, reply, c.Picker, opts...); err != nil {
+	rt, err := c.Pick(ctx, balancer.PickInfo{})
+	if err != nil {
+		return err
+	}
+	if err := c.unaryInt(ctx, method, req, reply, rt, opts...); err != nil {
 		return err
 	}
 	return nil
@@ -157,8 +169,8 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 }
 
 // NewStream rejects every streaming call with codes.Unimplemented: grpcx
-// carries unary calls only, and there is no stream client interceptor to hand
-// the call to. desc, method and opts are ignored.
+// carries unary calls only and offers no stream client interceptor, so there is
+// no handler to hand the call to. desc, method and opts are ignored.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	return nil, status.Unimplemented.Err()
 }

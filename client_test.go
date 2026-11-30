@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/vimcoders/grpcx/balancer"
+	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -36,18 +37,21 @@ func (p *fakePicker) Close() error {
 	return nil
 }
 
-// fakeRT stands in for one dialed backend: it records the calls it is handed
-// and returns whatever the test configured.
+// fakeRT stands in for one dialed backend: it records what it is handed and
+// returns whatever the test configured.
 type fakeRT struct {
+	payload   []byte
+	rtCalls   int
+	rtErr     error
 	invoked   string
 	invokeErr error
-	rtErr     error
-	calls     int
+	closes    int
 }
 
 // RoundTrip implements transport.RoundTripper.
-func (f *fakeRT) RoundTrip(context.Context, []byte, ...transport.CallOption) (transport.Buffer, error) {
-	f.calls++
+func (f *fakeRT) RoundTrip(_ context.Context, b []byte, _ ...transport.CallOption) (transport.Buffer, error) {
+	f.payload = append(f.payload[:0], b...)
+	f.rtCalls++
 	return nil, f.rtErr
 }
 
@@ -66,21 +70,14 @@ func (f *fakeRT) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.Ca
 }
 
 // Close implements io.Closer.
-func (f *fakeRT) Close() error { return nil }
-
-// defaultInterceptor is the unary interceptor DialContext installs, copied here
-// so the pick-and-forward path can be exercised without dialing.
-func defaultInterceptor(ctx context.Context, method string, req, reply any, balance balancer.Picker, opts ...grpc.CallOption) error {
-	rt, err := balance.Pick(ctx, balancer.PickInfo{FullMethodName: method})
-	if err != nil {
-		return err
-	}
-	return rt.Invoke(ctx, method, req, reply, opts...)
+func (f *fakeRT) Close() error {
+	f.closes++
+	return nil
 }
 
 // TestRoundTripPicksWithoutMethodName covers the load-balancing contract: the
-// pick names no method, because backends come from the K8s Service and every
-// endpoint is equally eligible.
+// pick names no method, because backends come from the K8s Service or DNS and
+// every endpoint is equally eligible.
 func TestRoundTripPicksWithoutMethodName(t *testing.T) {
 	p := &fakePicker{rt: &fakeRT{}}
 	c := &client{Picker: p}
@@ -90,8 +87,8 @@ func TestRoundTripPicksWithoutMethodName(t *testing.T) {
 	if len(p.picks) != 1 {
 		t.Fatalf("picked %d times, want 1", len(p.picks))
 	}
-	if got := p.picks[0]; got.FullMethodName != "" {
-		t.Errorf("PickInfo = %+v, want an empty value", got)
+	if got := p.picks[0]; got != (balancer.PickInfo{}) {
+		t.Errorf("PickInfo = %+v, want the zero value", got)
 	}
 }
 
@@ -99,13 +96,15 @@ func TestRoundTripPicksWithoutMethodName(t *testing.T) {
 // picked backend unchanged.
 func TestRoundTripForwardsThePayload(t *testing.T) {
 	rt := &fakeRT{}
-	p := &fakePicker{rt: rt}
-	c := &client{Picker: p}
-	if _, err := c.RoundTrip(context.Background(), []byte("x")); err != nil {
+	c := &client{Picker: &fakePicker{rt: rt}}
+	if _, err := c.RoundTrip(context.Background(), []byte("payload")); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
-	if rt.calls != 1 {
-		t.Errorf("backend saw %d round trips, want 1", rt.calls)
+	if rt.rtCalls != 1 {
+		t.Errorf("backend saw %d round trips, want 1", rt.rtCalls)
+	}
+	if string(rt.payload) != "payload" {
+		t.Errorf("payload = %q, want %q", rt.payload, "payload")
 	}
 }
 
@@ -119,27 +118,87 @@ func TestRoundTripReportsPickError(t *testing.T) {
 	}
 }
 
-// TestInvokeForwardsThroughTheInterceptor covers the unary path: the method
-// name reaches the picked backend and its error reaches the caller.
-func TestInvokeForwardsThroughTheInterceptor(t *testing.T) {
+// TestInvokeHandsTheCallToTheInterceptor covers the unary path: the interceptor
+// sees the method, both values and the caller's options, plus the backend the
+// call was picked for.
+func TestInvokeHandsTheCallToTheInterceptor(t *testing.T) {
+	var (
+		gotMethod string
+		gotReq    any
+		gotReply  any
+		gotOpts   []grpc.CallOption
+		gotInvoke grpc.ClientConnInterface
+	)
+	req, reply := &api.EchoRequest{}, &api.EchoResponse{}
+	opt := grpc.StaticMethod()
 	rt := &fakeRT{}
-	c := &client{unaryInt: defaultInterceptor, Picker: &fakePicker{rt: rt}}
-	if err := c.Invoke(context.Background(), "/api.EchoService/Echo", nil, nil); err != nil {
+	c := &client{Picker: &fakePicker{rt: rt}}
+	c.unaryInt = func(_ context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+		gotMethod, gotReq, gotReply, gotOpts, gotInvoke = method, req, reply, opts, invoke
+		return nil
+	}
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, req, reply, opt); err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	if rt.invoked != "/api.EchoService/Echo" {
-		t.Errorf("invoked = %q, want the method name", rt.invoked)
+	if gotMethod != api.EchoService_Echo_FullMethodName {
+		t.Errorf("method = %q, want the call's method", gotMethod)
+	}
+	if gotReq != req || gotReply != reply {
+		t.Errorf("req/reply = %p/%p, want the caller's %p/%p", gotReq, gotReply, req, reply)
+	}
+	if len(gotOpts) != 1 || gotOpts[0] != opt {
+		t.Errorf("opts = %v, want the caller's one option", gotOpts)
+	}
+	if gotInvoke != grpc.ClientConnInterface(rt) {
+		t.Errorf("interceptor got %v, want the picked backend", gotInvoke)
 	}
 }
 
-// TestInvokeReportsTheInterceptorError covers a failing interceptor.
+// TestInvokeReportsTheInterceptorError covers a failing interceptor: its error
+// is the call's error.
 func TestInvokeReportsTheInterceptorError(t *testing.T) {
 	boom := errors.New("interceptor")
-	c := &client{unaryInt: func(context.Context, string, any, any, balancer.Picker, ...grpc.CallOption) error {
+	c := &client{Picker: &fakePicker{rt: &fakeRT{}}}
+	c.unaryInt = func(context.Context, string, any, any, grpc.ClientConnInterface, ...grpc.CallOption) error {
 		return boom
-	}}
+	}
 	if err := c.Invoke(context.Background(), "/x/Y", nil, nil); !errors.Is(err, boom) {
 		t.Errorf("err = %v, want %v", err, boom)
+	}
+}
+
+// TestInvokeReportsThePickError covers an empty balancer: Invoke fails before
+// the interceptor runs.
+func TestInvokeReportsThePickError(t *testing.T) {
+	boom := errors.New("no backend")
+	called := false
+	c := &client{Picker: &fakePicker{err: boom}}
+	c.unaryInt = func(context.Context, string, any, any, grpc.ClientConnInterface, ...grpc.CallOption) error {
+		called = true
+		return nil
+	}
+	if err := c.Invoke(context.Background(), "/x/Y", nil, nil); !errors.Is(err, boom) {
+		t.Errorf("err = %v, want %v", err, boom)
+	}
+	if called {
+		t.Error("the interceptor ran after a failed pick")
+	}
+}
+
+// TestDefaultInterceptorForwardsToThePickedBackend covers the shape of the
+// interceptor DialContext installs: it hands the call to the backend Invoke
+// picked, so a unary call never lands back on the client itself.
+func TestDefaultInterceptorForwardsToThePickedBackend(t *testing.T) {
+	rt := &fakeRT{}
+	c := &client{Picker: &fakePicker{rt: rt}}
+	c.unaryInt = func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+		return invoke.Invoke(ctx, method, req, reply, opts...)
+	}
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, nil, nil); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if rt.invoked != api.EchoService_Echo_FullMethodName {
+		t.Errorf("backend invoked %q, want the call's method", rt.invoked)
 	}
 }
 
@@ -160,11 +219,11 @@ func TestOptionsAppendToTheTransportList(t *testing.T) {
 // writes a client field instead of a transport one.
 func TestWithUnaryClientInterceptorReplacesTheDefault(t *testing.T) {
 	called := false
-	i := func(context.Context, string, any, any, balancer.Picker, ...grpc.CallOption) error {
+	i := func(context.Context, string, any, any, grpc.ClientConnInterface, ...grpc.CallOption) error {
 		called = true
 		return nil
 	}
-	c := &client{}
+	c := &client{Picker: &fakePicker{rt: &fakeRT{}}}
 	WithUnaryClientInterceptor(i)(c)
 	if err := c.Invoke(context.Background(), "/x/Y", nil, nil); err != nil {
 		t.Fatalf("Invoke: %v", err)
@@ -194,5 +253,42 @@ func TestNewStreamIsUnimplemented(t *testing.T) {
 	_, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/x/Y")
 	if got := status.Code(err); got != codes.Unimplemented {
 		t.Errorf("code = %v, want Unimplemented", got)
+	}
+}
+
+// TestApplyMergesCallOptionsInOrder covers the framed header builder: a later
+// option overrides an earlier one, Metadatas accumulate, and StreamID only fills
+// an empty slot.
+func TestApplyMergesCallOptionsInOrder(t *testing.T) {
+	var opt api.CallOptions
+	Apply(&opt,
+		&CallOptions{FullMethodName: "/api.EchoService/Echo", Metadatas: []string{"a", "1"}},
+		&CallOptions{FullMethodName: "/api.PingService/Ping", Metadatas: []string{"b", "2"}},
+	)
+	if opt.FullMethodName != "/api.PingService/Ping" {
+		t.Errorf("FullMethodName = %q, want the last option's", opt.FullMethodName)
+	}
+	if len(opt.Metadatas) != 4 {
+		t.Errorf("Metadatas = %v, want both options appended", opt.Metadatas)
+	}
+
+	streamed := api.CallOptions{StreamID: 7}
+	Apply(&streamed, &CallOptions{StreamID: 9})
+	if streamed.StreamID != 7 {
+		t.Errorf("StreamID = %d, want the header's own 7", streamed.StreamID)
+	}
+}
+
+// TestApplySubstitutesNoDefault covers the merge rule: an option that names
+// nothing leaves the header empty, so the call site still sees that no timeout
+// or encoding was asked for.
+func TestApplySubstitutesNoDefault(t *testing.T) {
+	var opt api.CallOptions
+	Apply(&opt, &CallOptions{})
+	if opt.Timeout != 0 {
+		t.Errorf("Timeout = %d, want 0", opt.Timeout)
+	}
+	if opt.EncodingName != "" {
+		t.Errorf("EncodingName = %q, want empty", opt.EncodingName)
 	}
 }

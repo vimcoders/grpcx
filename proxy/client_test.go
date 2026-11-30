@@ -59,7 +59,7 @@ func service(name string, methods ...string) grpc.ServiceDesc {
 // twoRoutes routes /api.EchoService/Echo to a and /api.PingService/Ping to b.
 func twoRoutes() (*Client, *fakeConn, *fakeConn) {
 	a, b := &fakeConn{}, &fakeConn{}
-	c := &Client{endpoints: []endpoint{
+	c := &Client{desc: []ServiceDesc{
 		{ServiceDesc: service("api.EchoService", "Echo"), ClientConnInterface: a},
 		{ServiceDesc: service("api.PingService", "Ping"), ClientConnInterface: b},
 	}}
@@ -83,7 +83,7 @@ func TestRoundTripRoutesByMethodName(t *testing.T) {
 // service that carries the right name but not the method is not selected.
 func TestRoundTripSkipsRoutesWithoutTheMethod(t *testing.T) {
 	a := &fakeConn{}
-	c := &Client{endpoints: []endpoint{
+	c := &Client{desc: []ServiceDesc{
 		{ServiceDesc: service("api.EchoService", "Other"), ClientConnInterface: a},
 	}}
 	opt := &grpcx.CallOptions{FullMethodName: "/api.EchoService/Echo"}
@@ -110,7 +110,7 @@ func TestRoundTripWithNoOptionsIsUnimplemented(t *testing.T) {
 func TestRoundTripPropagatesTheRouteError(t *testing.T) {
 	boom := status.Unavailable.Err()
 	a := &fakeConn{err: boom}
-	c := &Client{endpoints: []endpoint{{ServiceDesc: service("api.EchoService", "Echo"), ClientConnInterface: a}}}
+	c := &Client{desc: []ServiceDesc{{ServiceDesc: service("api.EchoService", "Echo"), ClientConnInterface: a}}}
 	opt := &grpcx.CallOptions{FullMethodName: "/api.EchoService/Echo"}
 	if _, err := c.RoundTrip(context.Background(), nil, opt); status.Code(err) != codes.Unavailable {
 		t.Errorf("code = %v, want Unavailable", status.Code(err))
@@ -136,7 +136,7 @@ func TestInvokeRoutesByMethodName(t *testing.T) {
 func TestInvokePropagatesTheRouteError(t *testing.T) {
 	boom := status.Unavailable.Err()
 	a := &fakeConn{err: boom}
-	c := &Client{endpoints: []endpoint{{ServiceDesc: service("api.EchoService", "Echo"), ClientConnInterface: a}}}
+	c := &Client{desc: []ServiceDesc{{ServiceDesc: service("api.EchoService", "Echo"), ClientConnInterface: a}}}
 	if err := c.Invoke(context.Background(), "/api.EchoService/Echo", nil, nil); status.Code(err) != codes.Unavailable {
 		t.Errorf("code = %v, want Unavailable", status.Code(err))
 	}
@@ -179,5 +179,19 @@ func TestZeroValueRouterIsUsable(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+}
+
+// TestRegisterServiceReportsAnUnresolvableEndpoint covers a failed resolve: the
+// error reaches the caller and no route is recorded. A .invalid name never
+// resolves, so this needs no listener.
+func TestRegisterServiceReportsAnUnresolvableEndpoint(t *testing.T) {
+	var c Client
+	err := c.RegisterService("grpcx-does-not-exist.invalid:1", service("api.EchoService", "Echo"))
+	if err == nil {
+		t.Fatal("RegisterService returned nil for an unresolvable endpoint")
+	}
+	if len(c.desc) != 0 {
+		t.Errorf("routes = %d, want none after a failed resolve", len(c.desc))
 	}
 }

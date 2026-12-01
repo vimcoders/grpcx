@@ -167,7 +167,7 @@ type CallOptions api.CallOptions
 // opts has none, so a header the transport built keeps its own stream. apply
 // never fills in a default, so "this header named no timeout" survives to the
 // call site: Invoke and RoundTrip fold the context deadline in, and
-// defaultMethodHandler.Handle falls back to WithServerTimeout.
+// defaultUnaryHandler.Handle falls back to WithServerTimeout.
 func (c *CallOptions) apply(opts *api.CallOptions) {
 	opts.Timeout = cmp.Or(c.Timeout, opts.Timeout)
 	opts.FullMethodName = cmp.Or(c.FullMethodName, opts.FullMethodName)
@@ -192,11 +192,12 @@ func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 }
 
 // decodeCallOptions reads the request header frame off recv and returns the
-// header the wire actually carried. The header is decoded with the codec the
-// caller hands in, which both sides set to the built-in protobuf defaultCodec:
-// a header is always protobuf, and the subtype's entry only applies to the body.
-// Callers use it for dispatch and hand it to WithCallOptions when the handler
-// should see the same metadata and deadline.
+// header the wire actually carried. The caller supplies the header codec: both
+// client and server resolve it from their registries under encoding.Name, so it
+// is the built-in protobuf codec only when no caller entry claims that name. The
+// subtype named by the decoded header applies to the body, not to this lookup.
+// Callers use the result for dispatch and hand it to WithCallOptions when the
+// handler should see the same metadata and deadline.
 func decodeCallOptions(recv Recver, codec Codec) (*api.CallOptions, error) {
 	p, err := recv.Recv()
 	if err != nil {
@@ -228,7 +229,7 @@ func WithCallOptions(readonly *api.CallOptions) CallOption {
 	}
 }
 
-// defaultMethodHandler is the server-side view of one unary request: the codec
+// defaultUnaryHandler is the server-side view of one unary request: the codec
 // registry and the timeout ceiling it inherits by embedding Options, the service
 // implementation, the method handler resolved from the descriptor, and the
 // interceptor to run. The channel's other settings stay on the channel, not on a
@@ -240,7 +241,7 @@ func WithCallOptions(readonly *api.CallOptions) CallOption {
 // grpc.ServerStream. The stream id is not a field: it arrives with the call
 // options the dispatcher hands in, and is copied into the reply header, so the
 // reply lands on the stream the request came from.
-type defaultMethodHandler struct {
+type defaultUnaryHandler struct {
 	Options
 	imp      any
 	unaryInt grpc.UnaryServerInterceptor
@@ -256,14 +257,15 @@ type defaultMethodHandler struct {
 // and defaultTimeout, capped at defaultTimeout: a header that names a timeout
 // wins over the option, and the option can only tighten the ceiling. The codec
 // for this call is resolved from the header's content-subtype, so a request
-// naming a subtype the server does not have fails before the payload is decoded.
+// naming a subtype the server does not have fails before the payload is decoded;
+// the returned status is Unimplemented and retains the registry lookup error.
 // A handler that ran past its context is not allowed to claim success: the call
 // reports DeadlineExceeded instead of the reply it produced.
 //
 // Malformed metadata is answered with codes.InvalidArgument; a handler error is
 // returned as itself and turned into the response header's status code by the
 // dispatcher; a panic is recovered with codes.Internal.
-func (d *defaultMethodHandler) Handle(ctx context.Context, b Buffer, opts ...CallOption) (reply any, err error) {
+func (d *defaultUnaryHandler) Handle(ctx context.Context, b Buffer, opts ...CallOption) (reply any, err error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this
@@ -290,7 +292,7 @@ func (d *defaultMethodHandler) Handle(ctx context.Context, b Buffer, opts ...Cal
 	// name an entry this registry holds.
 	codec, err := d.GetCodec(opt.EncodingName)
 	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.Unimplemented, err.Error())
 	}
 	dec := func(in any) error { return codec.Unmarshal(b, in) }
 	res, err := d.Handler(d.imp, timeoutCtx, dec, d.unaryInt)

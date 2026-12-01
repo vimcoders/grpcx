@@ -86,16 +86,15 @@ func RegisterService(sd *grpc.ServiceDesc, ss any) ServerOption {
 }
 
 // WithServerCodec registers c as another entry in the server's codec registry,
-// with the same unpooled wrapping WithCodec applies. The built-in entry keeps
-// its own name, so c only takes effect for a request whose header names
-// c.Name().
+// with the same unpooled wrapping WithCodec applies. Ordinarily c handles request
+// and reply bodies whose content-subtype is c.Name(). If c claims encoding.Name,
+// first-match lookup also makes it the codec for request and reply headers and
+// for bodies that use the default subtype.
 //
-// The request header is decoded with the entry registered under encoding.Name,
-// never with c: the header is the frame that says which codec the body needs,
-// so it cannot itself depend on that answer. The reply is written the other way
-// round: sender.send encodes the reply header with the entry registered under
-// encoding.Name and only the reply body with the subtype the request named, and
-// it copies that subtype into the reply header rather than rewriting it.
+// Handle resolves the request-header codec from encoding.Name before reading a
+// call, and sender.send resolves the reply-header codec from the same name. The
+// request body uses the subtype named by its header; the reply body copies that
+// subtype, with an empty request subtype normalized to encoding.Name.
 func WithServerCodec(c encoding.Codec) ServerOption {
 	return func(so *ServerOptions) {
 		WithCodec(c)(&so.Options)
@@ -143,9 +142,10 @@ func WithServerTimeout(d time.Duration) ServerOption {
 // frame boundary. Concurrency comes from connections instead — the K8s Service
 // in front of the pods fans requests out across them.
 func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
-	// The request header codec is the built-in one, not a registry lookup: a
-	// header is always protobuf, and only the body it announces may use the
-	// subtype's entry, which defaultMethodHandler.Handle resolves later.
+	// Resolve the request-header codec once from the registry. A caller entry
+	// under encoding.Name overrides the built-in protobuf codec and must be able
+	// to decode api.CallOptions. The body codec is resolved later from the
+	// content-subtype carried by that decoded header.
 	codec, err := so.GetCodec(encoding.Name)
 	if err != nil {
 		return err
@@ -168,7 +168,7 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 
 // interceptor reads one request off the channel, resolves the target method from
 // the header, and dispatches to the matching unary handler: it reads the payload
-// frame itself and hands the buffer to defaultMethodHandler.Handle, then writes
+// frame itself and hands the buffer to defaultUnaryHandler.Handle, then writes
 // the reply the handler returned.
 //
 // A request that does not resolve to a registered unary method — an unknown
@@ -177,10 +177,11 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 // lookup walks the method table and compares with path.Join each entry, so it is
 // linear per request.
 //
-// The request header is decoded with the built-in protobuf codec Handle hands
-// in, never with a registry lookup: a header is always protobuf. The body codec
-// is resolved later, from the header's content-subtype, by
-// defaultMethodHandler.Handle.
+// Handle resolves the request-header codec from encoding.Name and passes it in.
+// The default registry supplies the built-in protobuf codec; a caller entry that
+// claims encoding.Name is used instead and must decode api.CallOptions. The body
+// codec is resolved later, from the decoded header's content-subtype, by
+// defaultUnaryHandler.Handle.
 //
 // The answer still goes through the same reply path as a success. An empty
 // request subtype is normalized to encoding.Name in the reply options, so the
@@ -209,7 +210,7 @@ func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Code
 		if opt.FullMethodName != path.Join("/", so.desc.ServiceName, v.MethodName) {
 			continue
 		}
-		d := &defaultMethodHandler{
+		d := &defaultUnaryHandler{
 			imp:      so.imp,
 			Options:  so.Options,
 			unaryInt: so.unaryInt,

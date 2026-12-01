@@ -11,8 +11,8 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// The router must satisfy the interface its routes are built from, including
-// the promoted NewStream of its embedded connection.
+// The router must satisfy the interface its routes are built from without
+// relying on its nil embedded connection.
 var _ grpcx.ClientConnInterface = (*Client)(nil)
 
 // fakeConn records what the router hands it and returns whatever the test
@@ -222,6 +222,22 @@ func TestZeroValueRouterIsUsable(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+}
+
+// TestNewStreamRejectsEveryStream covers the explicit interface method on both a
+// zero-value router and one with routes: neither may fall through to the nil
+// embedded connection, and a routed stream is still outside grpcx's unary model.
+func TestNewStreamRejectsEveryStream(t *testing.T) {
+	routed, _, _ := twoRoutes()
+	for _, c := range []*Client{{}, routed} {
+		stream, err := c.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch"}, "/api.EchoService/Watch")
+		if stream != nil {
+			t.Error("NewStream returned a stream")
+		}
+		if got := status.Code(err); got != codes.Unimplemented {
+			t.Errorf("NewStream code = %v, want Unimplemented (err = %v)", got, err)
+		}
 	}
 }
 

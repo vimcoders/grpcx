@@ -400,8 +400,8 @@ func TestRegisterServiceMethodReplacesTheDescriptor(t *testing.T) {
 // TestWithServerCodecResolvesTheRequestSubtype covers the option: a request that
 // names a registered subtype is decoded with that entry, which is the only way a
 // non-protobuf body reaches a handler. The entry is registered under its own name
-// rather than encoding.Name, because a caller entry claiming the built-in name
-// would also encode the reply header and leave the peer unable to parse it.
+// rather than encoding.Name. A caller entry claiming encoding.Name would also
+// handle request and reply headers, so it must be compatible with api.CallOptions.
 func TestWithServerCodecResolvesTheRequestSubtype(t *testing.T) {
 	codec := &upperCodec{}
 	addr := startServer(t, echoServiceOptions(WithServerCodec(codec)))
@@ -419,6 +419,67 @@ func TestWithServerCodecResolvesTheRequestSubtype(t *testing.T) {
 	}
 	if got := codec.unmarshals.Load(); got == 0 {
 		t.Error("the registered entry was never consulted")
+	}
+}
+
+// TestDefaultUnaryHandlerReportsAnUnknownSubtype covers the handler boundary
+// below the reply encoder: the lookup miss keeps its Unimplemented status and
+// error text, the method handler is not called, and the payload stays owned by
+// the dispatcher.
+func TestDefaultUnaryHandlerReportsAnUnknownSubtype(t *testing.T) {
+	so := echoServiceOptions()
+	called := false
+	d := &defaultUnaryHandler{
+		Options: so.Options,
+		Handler: func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
+			called = true
+			return nil, nil
+		},
+	}
+	payload := &countingBuffer{data: []byte("body")}
+
+	reply, err := d.Handle(context.Background(), payload, &CallOptions{EncodingName: "missing"})
+	if reply != nil {
+		t.Errorf("reply = %v, want nil", reply)
+	}
+	if got := status.Code(err); got != codes.Unimplemented {
+		t.Fatalf("error code = %v, want Unimplemented (err = %v)", got, err)
+	}
+	if got, want := status.Convert(err).Message(), status.Unimplemented.Err().Error(); got != want {
+		t.Errorf("error message = %q, want the lookup error %q", got, want)
+	}
+	if called {
+		t.Error("the method handler ran without a body codec")
+	}
+	if payload.freed != 0 {
+		t.Errorf("Handle freed the payload %d times, want 0", payload.freed)
+	}
+}
+
+// TestProtoNamedCodecHandlesHeadersOnBothSides proves the registry contract used
+// by WithCodec and WithServerCodec: a caller entry under encoding.Name replaces
+// the built-in codec for request and reply headers as well as message bodies.
+func TestProtoNamedCodecHandlesHeadersOnBothSides(t *testing.T) {
+	codec := &headerCountingCodec{Codec: encoding.GetCodec(encoding.Name)}
+	addr := startServer(t, echoServiceOptions(WithServerCodec(codec)))
+	c, err := DialContext(context.Background(), addr, WithCodec(codec))
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	var resp api.EchoResponse
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if resp.Message != "hi!" {
+		t.Errorf("reply = %q, want hi!", resp.Message)
+	}
+	if got := codec.marshals.Load(); got != 2 {
+		t.Errorf("header marshals = %d, want request and reply", got)
+	}
+	if got := codec.unmarshals.Load(); got != 2 {
+		t.Errorf("header unmarshals = %d, want request and reply", got)
 	}
 }
 

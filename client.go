@@ -50,17 +50,14 @@ type Option func(c *client)
 
 // WithCodec forwards transport.WithCodec, which appends the codec to the
 // transport registry under its own Name(), wrapped so it never hands out bytes
-// from the frame pool. A client resolves codecs by the built-in name only: Invoke
-// and RoundTrip marshal the body and the request header through the first
-// registry entry named encoding.Name, so a codec registered under any other name
-// is never used on the client side, while the server consults it for a request
-// whose header names that subtype and, under encoding.Name, for every reply
-// header it writes. Registering a codec as "proto" therefore
-// replaces the built-in body and request-header format for outgoing calls while
-// the receive loop still decodes reply headers with the built-in protobuf codec,
-// so register under encoding.Name only when the wire format stays protobuf. A
-// nil codec is stored as given, so a value that reaches it panics on the call
-// through the nil interface.
+// from the frame pool. A client only resolves encoding.Name: Invoke uses that
+// entry for message bodies, RoundTrip uses it for request headers, and the
+// receive loop uses it for reply headers. Entries under other names are not used
+// on the client side; the server consults them for request bodies whose headers
+// name those subtypes. Registering a codec as "proto" therefore replaces the
+// built-in entry for headers as well as bodies, so the peer must resolve a
+// compatible codec under encoding.Name too. A nil codec is stored as given, so
+// a value that reaches it panics on the call through the nil interface.
 func WithCodec(codec encoding.Codec) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithCodec(codec))

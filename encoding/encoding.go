@@ -74,9 +74,10 @@ func Marshal(msg any) ([]byte, error) {
 	return codec.Marshal(msg)
 }
 
-// Unmarshal decodes p into msg with the built-in codec. It is what the request
-// header uses: decodeCallOptions reads the header frame through it, whatever
-// codec the caller installed for message bodies.
+// Unmarshal decodes p into msg with the built-in codec. It is a standalone
+// helper for callers that explicitly want protobuf decoding. Transport request
+// headers instead go through the transport.Codec passed to decodeCallOptions,
+// which is resolved from the transport registry under Name.
 func Unmarshal(p []byte, msg any) error {
 	codec := GetCodec(Name)
 	return codec.Unmarshal(p, msg)

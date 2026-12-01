@@ -35,10 +35,10 @@ type ServiceDesc struct {
 }
 
 // Client is the router: it holds every route and matches a call against them in
-// registration order. Invoke, RoundTrip and Close are defined here, so they
-// never reach the embedded grpcx.ClientConnInterface, which is left nil; a call
-// to NewStream is the exception and would land on that nil field. The zero
-// value is usable: RegisterService adds routes to it.
+// registration order. Invoke, NewStream, RoundTrip and Close are defined here,
+// so they never reach the embedded grpcx.ClientConnInterface, which is left nil.
+// The zero value is usable: RegisterService adds routes to it, and calls made
+// before registration return Unimplemented rather than reaching that nil field.
 type Client struct {
 	desc []ServiceDesc
 	grpcx.ClientConnInterface
@@ -107,6 +107,13 @@ func (c *Client) Invoke(ctx context.Context, fullMethodName string, req any, rep
 		return v.Invoke(ctx, fullMethodName, req, reply, opts...)
 	}
 	return status.Unimplemented.Err()
+}
+
+// NewStream is not implemented: grpcx carries unary calls only, so every stream
+// request is rejected with codes.Unimplemented. The method exists to satisfy
+// grpc.ClientConnInterface; desc, fullMethodName and opts are ignored.
+func (c *Client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	return nil, status.Unimplemented.Err()
 }
 
 // Close closes every routed connection and returns nil: a connection's own

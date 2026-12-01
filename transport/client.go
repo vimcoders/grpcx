@@ -173,10 +173,9 @@ func DefaultOptions() Options {
 // table and the receive loop that demultiplexes responses. Invoke and RoundTrip
 // resolve encoding.Name from the embedded registry, which DialContext appends
 // the built-in entry to last through defaultCodec, so marshalled proto
-// messages come from the frame pool. The receive loop is the one exception:
-// Handle decodes every reply header with a fresh built-in defaultCodec instead
-// of consulting the registry, because a header is always protobuf whatever
-// subtype the body names.
+// messages come from the frame pool unless a caller entry claims that name.
+// Handle resolves reply headers through the same registry entry, so a caller
+// codec registered under encoding.Name must also handle api.CallOptions.
 //
 // streams and unaryID are guarded by the embedded RWMutex; the deleteStream and
 // getStream paths take it per frame, so the receive loop never holds the lock
@@ -250,8 +249,9 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 	// The receive loop owns the connection; a close error here has nobody left
 	// to report to, and the loop's own error is what it returns.
 	//
-	// The header codec is the built-in one rather than a registry lookup: a
-	// reply header is always protobuf, whatever subtype its body announces.
+	// Resolve the reply-header codec once from the registry. A caller entry
+	// under encoding.Name overrides the built-in protobuf codec and must be able
+	// to decode api.CallOptions as well as the bodies it handles elsewhere.
 	codec, err := c.GetCodec(encoding.Name)
 	if err != nil {
 		return err
@@ -426,10 +426,10 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	// The half-close is best effort: a failure to send it is already covered by
 	// whatever error the call returns.
 	defer func() { _ = s.CloseSend() }()
-	// The header names the built-in subtype unless a caller option overrides it:
+	// The header names encoding.Name unless a caller option overrides it:
 	// RoundTrip is the path Ping takes, and it passes no CallOption at all, so
-	// the default has to come from here for the header to be decodable by the
-	// peer's built-in entry.
+	// the default has to come from here for the peer to resolve the body codec
+	// under the same name.
 	in := api.CallOptions{StreamID: s.id, EncodingName: encoding.Name}
 	for _, o := range opts {
 		o.apply(&in)
@@ -476,12 +476,11 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 // the server can only answer codes.Unimplemented; that answer counts as proof
 // the connection is alive, and every other error is propagated.
 //
-// A reply whose code is not OK has already been freed by RoundTrip, so the
-// common path frees every frame it touched. The buffer a peer returns with
-// codes.OK is dropped here without being freed: the ping has no use for a
-// payload, and the frame is left to the collector instead of going back to the
-// pool. That only happens when a peer answers a methodless ping successfully,
-// which the built-in dispatcher never does.
+// A reply whose code is not OK has already been freed by RoundTrip. A peer that
+// answers a methodless ping with codes.OK returns a payload to Ping, and the
+// deferred Free below returns that buffer to its owner even though Ping has no
+// use for its bytes. The built-in dispatcher answers codes.Unimplemented, so the
+// successful-payload path is only for peers with different ping semantics.
 //
 // The balancer relies on Ping, so an idle connection never reaches the read
 // deadline.

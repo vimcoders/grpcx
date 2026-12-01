@@ -63,11 +63,35 @@ func (c *protoNamedCodec) Marshal(any) ([]byte, error) {
 	return []byte("stub"), nil
 }
 
-// Unmarshal implements encoding.Codec. It counts the call too, because the server
-// only decodes through an entry and never marshals with it.
+// Unmarshal implements encoding.Codec and counts calls from either side.
 func (c *protoNamedCodec) Unmarshal([]byte, any) error {
 	c.called.Add(1)
 	return nil
+}
+
+// headerCountingCodec delegates real protobuf work while counting CallOptions
+// marshals and unmarshals. One codec can be shared by client and server because
+// its counters are atomic.
+type headerCountingCodec struct {
+	encoding.Codec
+	marshals   atomic.Int64
+	unmarshals atomic.Int64
+}
+
+// Marshal implements encoding.Codec.
+func (c *headerCountingCodec) Marshal(v any) ([]byte, error) {
+	if _, ok := v.(*api.CallOptions); ok {
+		c.marshals.Add(1)
+	}
+	return c.Codec.Marshal(v)
+}
+
+// Unmarshal implements encoding.Codec.
+func (c *headerCountingCodec) Unmarshal(p []byte, v any) error {
+	if _, ok := v.(*api.CallOptions); ok {
+		c.unmarshals.Add(1)
+	}
+	return c.Codec.Unmarshal(p, v)
 }
 
 // namedCodec is a transport Codec with a name of its own, which is what the

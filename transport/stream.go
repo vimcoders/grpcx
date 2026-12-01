@@ -356,3 +356,31 @@ func (s *sender) send(m any, opts ...CallOption) error {
 	defer b.Free()
 	return s.Sender.Send(h.ReadOnlyData(), b.ReadOnlyData())
 }
+
+type serverStream struct {
+	grpc.ServerStream
+}
+
+func (s *serverStream) Handle(ctx context.Context, recv Recver, opts ...CallOption) error {
+	return nil
+}
+
+func (s *serverStream) Context() context.Context {
+	return nil
+}
+
+func (d *serverStream) RecvMsg(v any) error {
+	return nil
+}
+
+func (d *serverStream) SendMsg(v any) error {
+	s := sender{}
+	return s.send(v, &CallOptions{EncodingName: encoding.Name})
+}
+
+type defaultStreamHandler struct {
+}
+
+func (d *defaultStreamHandler) Handle(ctx context.Context, info *grpc.StreamServerInfo, opts ...CallOption) *serverStream {
+	return nil
+}

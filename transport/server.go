@@ -36,9 +36,11 @@ type ServerOption func(c *ServerOptions)
 // stream interceptor to configure.
 type ServerOptions struct {
 	Options
-	desc     *grpc.ServiceDesc
-	imp      any
-	unaryInt grpc.UnaryServerInterceptor
+	desc      *grpc.ServiceDesc
+	imp       any
+	unaryInt  grpc.UnaryServerInterceptor
+	streamInt grpc.StreamServerInterceptor
+	streams   map[uint32]*serverStream
 }
 
 // DefaultServerOptions returns a fresh ServerOptions for every call: the
@@ -53,7 +55,11 @@ func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 		unaryInt: func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (reply any, err error) {
 			return handler(ctx, req)
 		},
-		desc: &grpc.ServiceDesc{},
+		streamInt: func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			return handler(srv, stream)
+		},
+		streams: make(map[uint32]*serverStream),
+		desc:    &grpc.ServiceDesc{},
 	}
 	for _, v := range opts {
 		v(&st)
@@ -211,6 +217,21 @@ func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Code
 	opt, err := decodeCallOptions(ch, codec)
 	if err != nil {
 		return err
+	}
+	for _, v := range so.desc.Streams {
+		if opt.FullMethodName != path.Join("/", so.desc.ServiceName, v.StreamName) {
+			continue
+		}
+		if _, ok := so.streams[opt.StreamID]; ok {
+			delete(so.streams, opt.StreamID)
+			return nil
+		}
+		d := defaultStreamHandler{}
+		so.streams[opt.StreamID] = d.Handle(ctx, &grpc.StreamServerInfo{})
+		return nil
+	}
+	if s, ok := so.streams[opt.StreamID]; ok {
+		return s.Handle(ctx, ch, WithCallOptions(opt))
 	}
 	b, err := ch.Recv()
 	if err != nil {

@@ -24,9 +24,9 @@ func UnaryServerInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOptio
 }
 
 // WithServerCodec registers the codec in the transport options' codec registry
-// under its own name, unpooled whatever the batching threshold. A request only
-// uses it when its header names that content-subtype; the header itself is
-// always decoded with the entry registered under encoding.Name.
+// under its own name, unpooled. A request only uses it when its header names
+// that content-subtype; the header itself is always decoded with the entry
+// registered under encoding.Name.
 func WithServerCodec(codec encoding.Codec) ServerOption {
 	return transport.WithServerCodec(codec)
 }
@@ -38,20 +38,11 @@ func WithServerReadTimeout(d time.Duration) ServerOption {
 	return transport.WithServerReadTimeout(d)
 }
 
-// WithServerWriteTimeout sets how long the server waits for a write to flush
+// WithServerWriteTimeout sets how long the server waits for a write to complete
 // before failing the call. It reaches every accepted connection through
 // transport.WithWriteTimeout.
 func WithServerWriteTimeout(d time.Duration) ServerOption {
 	return transport.WithServerWriteTimeout(d)
-}
-
-// WithServerBufSize applies the byte threshold the built-in codec entry is
-// derived from: the unpooled entry while the threshold is positive, the
-// pool-backed entry when it is non-positive, which also turns batching off. A
-// custom codec registered through WithServerCodec keeps its unpooled wrapping
-// either way.
-func WithServerBufSize(n int) ServerOption {
-	return transport.WithServerBufSize(n)
 }
 
 // Handler serves one accepted connection at the transport level: it reads and

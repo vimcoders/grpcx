@@ -22,7 +22,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/vimcoders/grpcx/status"
@@ -65,17 +64,14 @@ func putmbuf(p []byte) {
 	buffers.Put(&p)
 }
 
-// channel owns one net.Conn: it frames outbound messages, reads inbound frames,
-// and batches writes when bufsize is non-zero. Options is embedded, so the
-// channel also carries the codec registry, but nothing here uses it: marshalling
-// belongs to the client and the server handlers, not to the framing layer.
+// channel owns one net.Conn: it frames outbound messages and reads inbound
+// frames. Options is embedded, so the channel also carries the codec registry,
+// but nothing here uses it: marshalling belongs to the client and the server
+// handlers, not to the framing layer.
 type channel struct {
 	Options
 	net.Conn
 	br *bufio.Reader
-	bw net.Buffers
-	t  *time.Timer
-	sync.Mutex
 }
 
 // newChannel wraps c with a buffered reader and applies opts on top of the
@@ -90,20 +86,6 @@ func newChannel(c net.Conn, opts ...Option) *channel {
 		br:      bufio.NewReaderSize(c, min(messageLengthMax, readBufSize)),
 		Options: defaultOptions,
 	}
-	// push is the timer flush. It writes the pending batch under the deadline
-	// the last Send armed. A failure closes the connection: Send already
-	// returned nil for the frames in that batch, so they are lost, and the
-	// close is the only signal left — the read side fails at once instead of
-	// sitting out the read timeout. The error is not logged here; the next
-	// Send reports a closed connection of its own.
-	push := func() {
-		x.Lock()
-		defer x.Unlock()
-		if _, err := x.bw.WriteTo(x.Conn); err != nil {
-			_ = x.Conn.Close()
-		}
-	}
-	x.t = time.AfterFunc(defaultFlushInterval, push)
 	return x
 }
 
@@ -146,28 +128,24 @@ func (ch *channel) Recv() (Buffer, error) {
 }
 
 // Send writes each slice as one frame: a 4-byte length header, then the bytes.
-// A caller sends a call as two frames — the marshalled header and the payload.
+// A caller sends a call as two frames — the marshalled header and the payload —
+// and both go out under one WriteTo, so the peer sees them in the order given,
+// back to back.
 //
-// With bufsize == 0 (the default) the write completes inside this call, and
-// the slices are free to reuse when it returns.
+// Every frame is written before Send returns: there is no pending batch and no
+// timer, so the slices are free to reuse the moment the call returns — on the
+// success path and on every error path. The bytes are borrowed until then.
 //
-// With bufsize > 0 the frames are appended to the pending batch by reference,
-// not copied. They are written when the batch reaches bufsize, or by the timer
-// after defaultFlushInterval. The caller's slices must not change until that
-// write happens.
+// A payload above messageLengthMax is refused with OutOfRange before anything
+// is written, so a rejected call leaves the connection on a frame boundary.
 //
-// The write deadline is armed once, at the top of the call, before any frame
-// is queued, so both paths write under a deadline that was just set.
+// The write deadline is armed once, before the first byte, and covers every
+// frame of the call: a peer that stops reading fails the call instead of
+// parking the writer.
 //
 // A failed write closes the connection and returns the I/O error joined with
-// the Close error and codes.Unavailable. Frames left in the batch are dropped:
-// the connection is closed, so no later flush can write them.
-//
-// The timer flush has no caller to report to. Send already returned nil for
-// those frames, so a failure there only closes the connection: the next Send
-// fails arming its deadline, and a call already waiting for a reply wakes on
-// the closed connection. bufsize == 0 is the only setting where every write
-// failure reaches its caller.
+// the Close error and codes.Unavailable. Frames already written are lost with
+// it, and the read side fails at once instead of waiting out its own deadline.
 func (ch *channel) Send(p ...[]byte) error {
 	var bw net.Buffers
 	for _, b := range p {
@@ -179,35 +157,20 @@ func (ch *channel) Send(p ...[]byte) error {
 		bw = append(bw, hwbuf[:], b)
 	}
 
-	ch.Lock()
-	defer ch.Unlock()
 	if err := ch.SetWriteDeadline(time.Now().Add(ch.writeTimeout)); err != nil {
 		return errors.Join(err, ch.Conn.Close(), status.Unavailable.Err())
 	}
-	var n int
-	ch.bw = append(ch.bw, bw...)
-	for _, b := range ch.bw {
-		n += len(b)
-	}
-	if n < ch.bufsize {
-		_ = ch.t.Reset(defaultFlushInterval)
-		return nil
-	}
-	defer ch.t.Stop()
-	if _, err := ch.bw.WriteTo(ch.Conn); err != nil {
+	if _, err := bw.WriteTo(ch.Conn); err != nil {
 		return errors.Join(err, ch.Conn.Close(), status.Unavailable.Err())
 	}
 	return nil
 }
 
-// Close closes the connection under the same lock as Send, so no flush is
-// in flight while the connection goes away, and stops the flush timer: frames
-// still in the batch are dropped, not written. The client calls it from a
-// sync.Once after canceling every live stream; the server calls it on
-// connection end.
+// Close closes the connection directly, without taking a channel lock. A Send
+// blocked in Write is woken by the close and reports the resulting error joined
+// with codes.Unavailable; Close does not wait for that Send to return. The client
+// calls it from a sync.Once after canceling every live stream, and the server
+// calls it when the connection ends.
 func (ch *channel) Close() error {
-	ch.Lock()
-	defer ch.Unlock()
-	defer ch.t.Stop()
 	return ch.Conn.Close()
 }

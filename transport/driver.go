@@ -25,17 +25,6 @@ const (
 	// is read directly once the buffer drains. messageLengthMax itself cost
 	// 4MB of heap per connection.
 	readBufSize = 32 * 1024
-	// defaultFlushInterval is the timer resolution Go's runtime timer wheel
-	// settles on, so it is the shortest useful flush delay, and the only one a
-	// batched connection runs at: Options carries no interval field.
-	defaultFlushInterval = time.Millisecond
-	// defaultBufSize is the size of one batching block. WithBufSize takes bytes
-	// directly, so this constant only sets the defaultMaxBufSize ceiling:
-	// sixteen blocks.
-	defaultBufSize = 1024
-	// defaultMaxBufSize bounds the send buffer at 16 blocks, matching the
-	// default TCP send buffer on Linux.
-	defaultMaxBufSize = 16 * defaultBufSize
 	// defaultMaxStreams is the default maximum number of concurrent streams
 	// per connection.
 	defaultMaxStreams = math.MaxUint16
@@ -50,8 +39,7 @@ const (
 	// keepalive period, or idle connections are torn down between pings.
 	defaultReadTimeout = 3 * defaultKeepalive
 	// defaultWriteTimeout bounds a single write: Send arms the write deadline on
-	// every call, and the flush timer writes under the deadline the last Send
-	// armed.
+	// every call and writes every frame of it before returning.
 	defaultWriteTimeout = defaultTimeout
 	// defaultKeepalive is the idle period at which the round robin balancer pings
 	// a connection. It is three defaultTimeouts rather than gRPC's ten-second
@@ -71,10 +59,8 @@ type RoundTripper interface {
 	// wire as given: p is a message body the caller already has, not an object
 	// to encode.
 	//
-	// With batching off (the default) p is written before RoundTrip returns.
-	// Once WithBufSize is set, the frame can sit in the pending batch for up to
-	// one flush interval: the caller must neither change the bytes nor free the
-	// buffer holding them until the flush.
+	// The frames are written before RoundTrip returns, so the caller may reuse
+	// p as soon as RoundTrip has returned, whichever way the call ended.
 	RoundTrip(context.Context, []byte, ...CallOption) (Buffer, error)
 	// Ping sends an empty request to keep the connection from hitting the read
 	// deadline.
@@ -85,9 +71,9 @@ type RoundTripper interface {
 
 // Sender writes frames onto one connection: every argument becomes a single
 // length-prefixed frame, so a caller sends the header and the payload as two
-// frames. The slices are borrowed, not owned: a batched channel keeps them by
-// reference until the flush, so the caller must not change or free them before
-// that write has happened.
+// frames. The slices are borrowed, not owned: a failed write can leave them
+// half-sent, so the caller keeps them until Send returns, and Send never stores
+// them for a later write.
 type Sender interface {
 	Send(...[]byte) error
 }
@@ -99,8 +85,8 @@ type Recver interface {
 	Recv() (Buffer, error)
 }
 
-// SendCloser is a Sender that also closes the connection. Frames still held in
-// the send buffer are dropped at that point rather than written out first.
+// SendCloser is a Sender that also closes the connection. Frames a Send was
+// still writing when the close landed are lost rather than retried.
 type SendCloser interface {
 	Sender
 	io.Closer
@@ -155,14 +141,13 @@ type Buffer interface {
 // advertises on the wire, and it is the key the registry resolves a header
 // against.
 //
-// Two wrappers exist, and Options.defaultCodec picks between them for the
-// built-in entry from the batching threshold. defaultCodec handles proto.Message
-// with protobuf in both directions, using a pool buffer when marshalling, and
-// holds nothing else: a value that is not a proto.Message is refused with
-// Unimplemented there. emptyCodec delegates every value, proto included, and
-// hands out buffers the pool never owns. Every codec a caller registers through
-// WithCodec or WithServerCodec is wrapped in emptyCodec, so a custom encoding
-// never reaches the pool.
+// Two wrappers exist. defaultCodec is the built-in entry and handles
+// proto.Message with protobuf in both directions, using a pool buffer when
+// marshalling, and holds nothing else: a value that is not a proto.Message is
+// refused with Unimplemented there. emptyCodec delegates every value, proto
+// included, and hands out buffers the pool never owns. Every codec a caller
+// registers through WithCodec or WithServerCodec is wrapped in emptyCodec, so a
+// custom encoding never reaches the pool.
 type Codec interface {
 	Name() string
 	Marshal(any) (Buffer, error)

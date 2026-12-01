@@ -5,224 +5,190 @@ import (
 	"time"
 
 	"github.com/vimcoders/grpcx/encoding"
+	"github.com/vimcoders/grpcx/status"
 
 	"google.golang.org/grpc/codes"
 )
 
-// TestDefaultOptionsCarryThePackageDefaults covers the zero value every
-// constructor starts from: the package constants for every limit, batching off
-// and an empty registry the caller side fills with the built-in entry.
-func TestDefaultOptionsCarryThePackageDefaults(t *testing.T) {
-	o := DefaultOptions()
-	if o.maxStreams != defaultMaxStreams {
-		t.Errorf("maxStreams = %d, want %d", o.maxStreams, defaultMaxStreams)
+// TestDefaultOptionsValues covers the package defaults: every field a call
+// relies on is set, so no zero value reaches a deadline or a limit.
+func TestDefaultOptionsValues(t *testing.T) {
+	opt := DefaultOptions()
+
+	if opt.maxStreams != defaultMaxStreams {
+		t.Errorf("maxStreams = %d, want %d", opt.maxStreams, uint32(defaultMaxStreams))
 	}
-	if o.timeout != defaultTimeout {
-		t.Errorf("timeout = %v, want %v", o.timeout, defaultTimeout)
+	if opt.timeout != defaultTimeout {
+		t.Errorf("timeout = %v, want %v", opt.timeout, defaultTimeout)
 	}
-	if o.readTimeout != defaultReadTimeout {
-		t.Errorf("readTimeout = %v, want %v", o.readTimeout, defaultReadTimeout)
+	if opt.readTimeout != defaultReadTimeout {
+		t.Errorf("readTimeout = %v, want %v", opt.readTimeout, defaultReadTimeout)
 	}
-	if o.writeTimeout != defaultWriteTimeout {
-		t.Errorf("writeTimeout = %v, want %v", o.writeTimeout, defaultWriteTimeout)
+	if opt.writeTimeout != defaultWriteTimeout {
+		t.Errorf("writeTimeout = %v, want %v", opt.writeTimeout, defaultWriteTimeout)
 	}
-	if o.keepalive != defaultKeepalive {
-		t.Errorf("keepalive = %v, want %v", o.keepalive, defaultKeepalive)
+	if opt.keepalive != defaultKeepalive {
+		t.Errorf("keepalive = %v, want %v", opt.keepalive, defaultKeepalive)
 	}
-	if o.bufsize != 0 {
-		t.Errorf("bufsize = %d, want 0: batching is off by default", o.bufsize)
-	}
-	if len(o.registeredCodecs) != 0 {
-		t.Errorf("registry holds %d entries, want 0", len(o.registeredCodecs))
+	if len(opt.registeredCodecs) != 0 {
+		t.Errorf("registeredCodecs = %d entries, want none", len(opt.registeredCodecs))
 	}
 }
 
-// TestWithMaxStreamsFallsBackOnZero covers the limit option: zero is replaced by
-// the package default rather than stored as a "no cap" request, which is why zero
-// is free to mean closed.
-func TestWithMaxStreamsFallsBackOnZero(t *testing.T) {
-	o := DefaultOptions()
-	WithMaxStreams(0)(&o)
-	if o.maxStreams != defaultMaxStreams {
-		t.Errorf("maxStreams = %d, want the default %d", o.maxStreams, defaultMaxStreams)
+// TestDefaultOptionsIsAFreshValue covers the per-call construction: a server and
+// a client each get their own registry, so registering on one never reaches the
+// other.
+func TestDefaultOptionsIsAFreshValue(t *testing.T) {
+	a := DefaultOptions()
+	b := DefaultOptions()
+
+	a.RegisterCodec(&upperCodec{})
+	if _, err := b.GetCodec("TEST-Upper"); err == nil {
+		t.Fatal("a registration on one Options reached another")
 	}
-	WithMaxStreams(4)(&o)
-	if o.maxStreams != 4 {
-		t.Errorf("maxStreams = %d, want 4", o.maxStreams)
+	if _, err := a.GetCodec("TEST-Upper"); err != nil {
+		t.Fatalf("GetCodec on the registered Options: %v", err)
 	}
 }
 
-// TestWithTimeoutFallsBackOnZero covers the per-request timeout option.
-func TestWithTimeoutFallsBackOnZero(t *testing.T) {
-	o := DefaultOptions()
-	WithTimeout(0)(&o)
-	if o.timeout != defaultTimeout {
-		t.Errorf("timeout = %v, want %v", o.timeout, defaultTimeout)
+// TestWithMaxStreamsFallsBackToTheDefault covers the zero fallback: a caller that
+// passes no limit gets the package default, never a cap of zero, which is the
+// closed marker Close writes.
+func TestWithMaxStreamsFallsBackToTheDefault(t *testing.T) {
+	opt := DefaultOptions()
+	WithMaxStreams(0)(&opt)
+	if opt.maxStreams != defaultMaxStreams {
+		t.Errorf("maxStreams = %d, want the default %d", opt.maxStreams, uint32(defaultMaxStreams))
 	}
-	WithTimeout(2 * time.Second)(&o)
-	if o.timeout != 2*time.Second {
-		t.Errorf("timeout = %v, want 2s", o.timeout)
+
+	WithMaxStreams(4)(&opt)
+	if opt.maxStreams != 4 {
+		t.Errorf("maxStreams = %d, want 4", opt.maxStreams)
 	}
 }
 
-// TestWithReadTimeoutFallsBackOnZero covers the frame-read deadline option.
-func TestWithReadTimeoutFallsBackOnZero(t *testing.T) {
-	o := DefaultOptions()
-	WithReadTimeout(0)(&o)
-	if o.readTimeout != defaultReadTimeout {
-		t.Errorf("readTimeout = %v, want %v", o.readTimeout, defaultReadTimeout)
+// TestWithTimeoutFallsBackToTheDefault covers the same rule for the timeout the
+// ping budget is capped by.
+func TestWithTimeoutFallsBackToTheDefault(t *testing.T) {
+	opt := DefaultOptions()
+	WithTimeout(0)(&opt)
+	if opt.timeout != defaultTimeout {
+		t.Errorf("timeout = %v, want the default %v", opt.timeout, defaultTimeout)
 	}
-	WithReadTimeout(50 * time.Millisecond)(&o)
-	if o.readTimeout != 50*time.Millisecond {
-		t.Errorf("readTimeout = %v, want 50ms", o.readTimeout)
+
+	WithTimeout(2 * time.Second)(&opt)
+	if got := opt.Timeout(); got != 2*time.Second {
+		t.Errorf("Timeout() = %v, want 2s", got)
 	}
 }
 
-// TestWithWriteTimeoutFallsBackOnZero covers the write deadline option.
-func TestWithWriteTimeoutFallsBackOnZero(t *testing.T) {
-	o := DefaultOptions()
-	WithWriteTimeout(0)(&o)
-	if o.writeTimeout != defaultWriteTimeout {
-		t.Errorf("writeTimeout = %v, want %v", o.writeTimeout, defaultWriteTimeout)
+// TestWithTimeoutsFallBackToTheDefaults covers the two deadlines a channel arms:
+// both replace a zero with their package default and keep a positive value as
+// given.
+func TestWithTimeoutsFallBackToTheDefaults(t *testing.T) {
+	opt := DefaultOptions()
+
+	WithReadTimeout(0)(&opt)
+	WithWriteTimeout(0)(&opt)
+	if opt.readTimeout != defaultReadTimeout || opt.writeTimeout != defaultWriteTimeout {
+		t.Errorf("deadlines = %v/%v, want the defaults %v/%v",
+			opt.readTimeout, opt.writeTimeout, defaultReadTimeout, defaultWriteTimeout)
 	}
-	WithWriteTimeout(50 * time.Millisecond)(&o)
-	if o.writeTimeout != 50*time.Millisecond {
-		t.Errorf("writeTimeout = %v, want 50ms", o.writeTimeout)
+
+	WithReadTimeout(time.Second)(&opt)
+	WithWriteTimeout(time.Second)(&opt)
+	if opt.readTimeout != time.Second || opt.writeTimeout != time.Second {
+		t.Errorf("deadlines = %v/%v, want 1s/1s", opt.readTimeout, opt.writeTimeout)
 	}
 }
 
-// TestWithBufSizeStoresTheValueUnderTheCeiling covers the batching threshold:
-// the value is stored as given up to the ceiling, and a negative value is stored
-// too, so no byte count ever falls below it and Send never queues.
-func TestWithBufSizeStoresTheValueUnderTheCeiling(t *testing.T) {
-	o := DefaultOptions()
-	WithBufSize(0)(&o)
-	if o.bufsize != 0 {
-		t.Errorf("bufsize = %d, want 0", o.bufsize)
-	}
-	WithBufSize(4096)(&o)
-	if o.bufsize != 4096 {
-		t.Errorf("bufsize = %d, want 4096", o.bufsize)
-	}
-	WithBufSize(defaultMaxBufSize * 2)(&o)
-	if o.bufsize != defaultMaxBufSize {
-		t.Errorf("bufsize = %d, want the ceiling %d", o.bufsize, defaultMaxBufSize)
-	}
-	WithBufSize(-8)(&o)
-	if o.bufsize != -8 {
-		t.Errorf("bufsize = %d, want -8 stored as given", o.bufsize)
+// TestKeepaliveIsNotDerivedFromTheTimeout covers the getter: the idle period is
+// the fixed package value whatever a caller set the timeout to, because the
+// balancer relies on the period being shorter than the read deadline.
+func TestKeepaliveIsNotDerivedFromTheTimeout(t *testing.T) {
+	opt := DefaultOptions()
+	WithTimeout(10 * time.Second)(&opt)
+
+	if got := opt.Keepalive(); got != defaultKeepalive {
+		t.Errorf("Keepalive() = %v, want %v", got, defaultKeepalive)
 	}
 }
 
-// TestRegisterCodecWrapsEveryEntry covers the wrapping rule: a caller's codec
-// becomes an emptyCodec, so its bytes never come from the frame pool whatever
-// the batching threshold.
-func TestRegisterCodecWrapsEveryEntry(t *testing.T) {
-	o := DefaultOptions()
-	inner := &byteCodec{name: "custom", marshal: []byte{0x01}}
-	o.RegisterCodec(inner)
-	if len(o.registeredCodecs) != 1 {
-		t.Fatalf("registry holds %d entries, want 1", len(o.registeredCodecs))
-	}
-	wrapped, ok := o.registeredCodecs[0].(*emptyCodec)
-	if !ok {
-		t.Fatalf("entry is %T, want *emptyCodec", o.registeredCodecs[0])
-	}
-	if wrapped.Codec != inner {
-		t.Error("entry does not wrap the codec the caller registered")
-	}
-}
+// TestRegisterCodecWrapsTheEntry covers what the registry stores: an entry is
+// wrapped so its bytes never come from the frame pool, and marshalling it yields
+// an emptyBuffer.
+func TestRegisterCodecWrapsTheEntry(t *testing.T) {
+	opt := DefaultOptions()
+	WithCodec(&upperCodec{})(&opt)
 
-// TestWithCodecAppendsThroughRegisterCodec covers the option form of the same
-// registration.
-func TestWithCodecAppendsThroughRegisterCodec(t *testing.T) {
-	o := DefaultOptions()
-	WithCodec(&byteCodec{name: "custom"})(&o)
-	if len(o.registeredCodecs) != 1 {
-		t.Fatalf("registry holds %d entries, want 1", len(o.registeredCodecs))
-	}
-	if got := o.registeredCodecs[0].Name(); got != "custom" {
-		t.Errorf("entry Name = %q, want custom", got)
-	}
-}
-
-// TestGetCodecReturnsTheFirstMatch covers the linear lookup: duplicate names are
-// not deduplicated on insert, so the first entry wins.
-func TestGetCodecReturnsTheFirstMatch(t *testing.T) {
-	o := DefaultOptions()
-	o.RegisterCodec(&byteCodec{name: "dup", marshal: []byte{0x01}})
-	o.RegisterCodec(&byteCodec{name: "dup", marshal: []byte{0x02}})
-	c, err := o.GetCodec("dup")
+	codec, err := opt.GetCodec("TEST-Upper")
 	if err != nil {
 		t.Fatalf("GetCodec: %v", err)
 	}
-	if c.Name() != "dup" {
-		t.Errorf("Name = %q, want dup", c.Name())
-	}
-	b, err := c.Marshal(nil)
+	b, err := codec.Marshal(&struct{}{})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	if string(b.ReadOnlyData()) != "\x01" {
-		t.Errorf("bytes = %x, want 01: the first entry answers", b.ReadOnlyData())
+	if _, ok := b.(emptyBuffer); !ok {
+		t.Errorf("buffer is %T, want emptyBuffer", b)
+	}
+	b.Free()
+}
+
+// TestGetCodecComparesTheSubtypeExactly covers the lookup: the comparison is
+// exact, so the lowercased spelling the process-wide registry uses does not
+// resolve an entry here.
+func TestGetCodecComparesTheSubtypeExactly(t *testing.T) {
+	opt := DefaultOptions()
+	WithCodec(&upperCodec{})(&opt)
+
+	if _, err := opt.GetCodec("TEST-Upper"); err != nil {
+		t.Fatalf("GetCodec as registered: %v", err)
+	}
+	_, err := opt.GetCodec("test-upper")
+	if err == nil {
+		t.Fatal("GetCodec accepted a differently cased subtype")
+	}
+	if code := status.Code(err); code != codes.Unimplemented {
+		t.Errorf("miss error code = %v, want Unimplemented", code)
 	}
 }
 
-// TestGetCodecIsCaseSensitive covers the mismatch with the process-wide registry:
-// the option registry compares names as given, so a header's spelling has to
-// match the entry exactly.
-func TestGetCodecIsCaseSensitive(t *testing.T) {
-	o := DefaultOptions()
-	o.RegisterCodec(&byteCodec{name: "proto"})
-	if _, err := o.GetCodec("PROTO"); statusCode(err) != codes.Unimplemented {
-		t.Errorf("GetCodec code = %v, want Unimplemented (err = %v)", statusCode(err), err)
+// TestGetCodecReturnsTheFirstMatch covers the duplicate rule: entries are
+// appended, never deduplicated, and the first one under a name wins — which is
+// why a caller entry registered under encoding.Name resolves before the built-in
+// entry defaultCodec appends last.
+func TestGetCodecReturnsTheFirstMatch(t *testing.T) {
+	opt := DefaultOptions()
+	WithCodec(&upperCodec{})(&opt)
+	WithCodec(&failingCodec{})(&opt)
+
+	codec, err := opt.GetCodec("TEST-Upper")
+	if err != nil {
+		t.Fatalf("GetCodec: %v", err)
+	}
+	// The first entry is the stub that succeeds; the second would refuse this
+	// value, so a successful marshal proves the order.
+	if _, err := codec.Marshal("anything"); err != nil {
+		t.Fatalf("Marshal through the first entry: %v", err)
+	}
+	if len(opt.registeredCodecs) != 2 {
+		t.Errorf("registry holds %d entries, want 2", len(opt.registeredCodecs))
 	}
 }
 
-// TestGetCodecMissReportsUnimplemented covers the failure the dispatchers
-// propagate: a subtype this side does not have fails instead of silently
-// decoding with another wire format.
-func TestGetCodecMissReportsUnimplemented(t *testing.T) {
-	o := DefaultOptions()
-	c, err := o.GetCodec(encoding.Name)
-	if statusCode(err) != codes.Unimplemented {
-		t.Fatalf("GetCodec code = %v, want Unimplemented (err = %v)", statusCode(err), err)
-	}
-	if c != nil {
-		t.Errorf("codec = %v, want nil on a miss", c)
-	}
-}
+// TestDefaultCodecIsTheBuiltInEntry covers the entry DialContext and
+// DefaultServerOptions append: it advertises encoding.Name and encodes proto
+// messages.
+func TestDefaultCodecIsTheBuiltInEntry(t *testing.T) {
+	opt := DefaultOptions()
+	codec := opt.defaultCodec()
 
-// TestDefaultCodecShapeFollowsTheBatchingThreshold covers the built-in entry: a
-// pooled defaultCodec while batching is off, an unpooled emptyCodec over the
-// encoding package's codec once the threshold is positive.
-func TestDefaultCodecShapeFollowsTheBatchingThreshold(t *testing.T) {
-	o := DefaultOptions()
-	if _, ok := o.defaultCodec().(*defaultCodec); !ok {
-		t.Errorf("entry is %T, want *defaultCodec with batching off", o.defaultCodec())
-	}
-	WithBufSize(1024)(&o)
-	entry, ok := o.defaultCodec().(*emptyCodec)
-	if !ok {
-		t.Fatalf("entry is %T, want *emptyCodec with batching on", o.defaultCodec())
-	}
-	if got := entry.Name(); got != encoding.Name {
+	if got := codec.Name(); got != encoding.Name {
 		t.Errorf("Name = %q, want %q", got, encoding.Name)
 	}
-}
-
-// TestAccessorsReportTheStoredValues covers Keepalive and Timeout, the two values
-// the balancer and Ping read.
-func TestAccessorsReportTheStoredValues(t *testing.T) {
-	o := DefaultOptions()
-	if got := o.Keepalive(); got != defaultKeepalive {
-		t.Errorf("Keepalive = %v, want %v", got, defaultKeepalive)
-	}
-	if got := o.Timeout(); got != defaultTimeout {
-		t.Errorf("Timeout = %v, want %v", got, defaultTimeout)
-	}
-	WithTimeout(3 * time.Second)(&o)
-	if got := o.Timeout(); got != 3*time.Second {
-		t.Errorf("Timeout after WithTimeout = %v, want 3s", got)
+	opt.registeredCodecs = append(opt.registeredCodecs, codec)
+	if _, err := opt.GetCodec(encoding.Name); err != nil {
+		t.Errorf("the built-in entry does not resolve under %q: %v", encoding.Name, err)
 	}
 }

@@ -1,6 +1,8 @@
 package transport
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/vimcoders/grpcx/encoding"
@@ -8,161 +10,257 @@ import (
 	"github.com/vimcoders/grpcx/status"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 )
 
-// TestEmptyBufferIsAReadOnlyViewOfForeignBytes covers the adapter every
-// caller-registered codec goes through: the bytes are read as given and Free
-// does nothing, because they never came from the frame pool.
-func TestEmptyBufferIsAReadOnlyViewOfForeignBytes(t *testing.T) {
-	b := emptyBuffer([]byte{0x01, 0x02})
-	if got := b.ReadOnlyData(); len(got) != 2 || got[0] != 0x01 || got[1] != 0x02 {
-		t.Fatalf("ReadOnlyData = %v, want the same bytes", got)
-	}
-	b.Free()
-	if got := b.ReadOnlyData(); len(got) != 2 {
-		t.Errorf("bytes are gone after Free: %v", got)
-	}
+// upperCodec is a stub encoding.Codec whose name carries upper case, so a test
+// can tell a lookup by the registered key from a lookup by the name as given. The
+// counters are atomic because a server may consult the codec on its own goroutine.
+type upperCodec struct {
+	marshalled []any
+	unmarshals atomic.Int64
 }
 
-// TestDefaultCodecRoundTripsAProtoMessage covers the pooled path: Marshal hands
-// out a pool buffer sized by proto.Size and Unmarshal decodes it in place.
-func TestDefaultCodecRoundTripsAProtoMessage(t *testing.T) {
-	c := defaultCodec{}
-	req := &api.EchoRequest{Message: "hi"}
-	b, err := c.Marshal(req)
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	defer b.Free()
-	var out api.EchoRequest
-	if err := c.Unmarshal(b, &out); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	if out.Message != "hi" {
-		t.Errorf("Message = %q, want hi", out.Message)
-	}
+// Name implements encoding.Codec.
+func (c *upperCodec) Name() string { return "TEST-Upper" }
+
+// Marshal implements encoding.Codec.
+func (c *upperCodec) Marshal(v any) ([]byte, error) {
+	c.marshalled = append(c.marshalled, v)
+	return []byte("stub"), nil
 }
 
-// TestDefaultCodecRefusesEveryNonProtoValue covers the single wire format rule:
-// a value that is not a proto.Message is rejected in both directions rather than
-// encoded some other way.
-func TestDefaultCodecRefusesEveryNonProtoValue(t *testing.T) {
-	c := defaultCodec{}
-	b, err := c.Marshal("not a message")
-	if statusCode(err) != codes.Unimplemented {
-		t.Fatalf("Marshal code = %v, want Unimplemented (err = %v)", statusCode(err), err)
-	}
-	if b != nil {
-		t.Errorf("Marshal returned %v alongside the error, want nil", b)
-	}
-	if err := c.Unmarshal(newCountedBuffer([]byte{0x01}), "not a message"); statusCode(err) != codes.Unimplemented {
-		t.Errorf("Unmarshal code = %v, want Unimplemented (err = %v)", statusCode(err), err)
-	}
+// Unmarshal implements encoding.Codec.
+func (c *upperCodec) Unmarshal(_ []byte, _ any) error {
+	c.unmarshals.Add(1)
+	return nil
 }
 
-// TestDefaultCodecNameIsTheBuiltInSubtype covers the key the registry holds the
-// built-in entry under.
-func TestDefaultCodecNameIsTheBuiltInSubtype(t *testing.T) {
+// failingCodec refuses every value, so a test can drive the error branches of
+// the wrappers.
+type failingCodec struct{}
+
+// Name implements encoding.Codec.
+func (failingCodec) Name() string { return "TEST-Failing" }
+
+// Marshal implements encoding.Codec.
+func (failingCodec) Marshal(any) ([]byte, error) { return nil, status.Internal.Err() }
+
+// Unmarshal implements encoding.Codec.
+func (failingCodec) Unmarshal([]byte, any) error { return status.Internal.Err() }
+
+// protoNamedCodec is a stub encoding.Codec that registers under encoding.Name, so
+// a test can tell which entry a call resolves when both claim the same subtype.
+// The counter is atomic because the server consults it on its own goroutine.
+type protoNamedCodec struct{ called atomic.Int64 }
+
+// Name implements encoding.Codec.
+func (c *protoNamedCodec) Name() string { return encoding.Name }
+
+// Marshal implements encoding.Codec.
+func (c *protoNamedCodec) Marshal(any) ([]byte, error) {
+	c.called.Add(1)
+	return []byte("stub"), nil
+}
+
+// Unmarshal implements encoding.Codec. It counts the call too, because the server
+// only decodes through an entry and never marshals with it.
+func (c *protoNamedCodec) Unmarshal([]byte, any) error {
+	c.called.Add(1)
+	return nil
+}
+
+// namedCodec is a transport Codec with a name of its own, which is what the
+// process-wide registry takes.
+type namedCodec struct{ name string }
+
+// Name implements Codec.
+func (c *namedCodec) Name() string { return c.name }
+
+// Marshal implements Codec.
+func (c *namedCodec) Marshal(any) (Buffer, error) { return emptyBuffer([]byte("stub")), nil }
+
+// Unmarshal implements Codec.
+func (c *namedCodec) Unmarshal(Buffer, any) error { return nil }
+
+// TestDefaultCodecName covers the registry key: the built-in entry advertises
+// the content-subtype every request header carries.
+func TestDefaultCodecName(t *testing.T) {
 	if got := (&defaultCodec{}).Name(); got != encoding.Name {
 		t.Errorf("Name = %q, want %q", got, encoding.Name)
 	}
 }
 
-// TestEmptyCodecHandsEveryValueToTheEmbeddedCodec covers the wrapping rule: a
-// proto.Message takes the same path as any other value, so a custom encoding
-// sees the message itself rather than a protobuf rendering of it.
-func TestEmptyCodecHandsEveryValueToTheEmbeddedCodec(t *testing.T) {
-	inner := &byteCodec{name: "custom", marshal: []byte{0x01}}
-	c := &emptyCodec{inner}
-	req := &api.EchoRequest{Message: "hi"}
-	b, err := c.Marshal(req)
+// TestDefaultCodecRoundTripsAProtoMessage covers both directions: Marshal hands
+// out a buffer holding the wire bytes, and Unmarshal reads another message out
+// of it.
+func TestDefaultCodecRoundTripsAProtoMessage(t *testing.T) {
+	codec := &defaultCodec{}
+	in := &api.EchoRequest{Message: "hi"}
+
+	b, err := codec.Marshal(in)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	if len(inner.marshaled) != 1 || inner.marshaled[0] != req {
-		t.Fatalf("embedded codec saw %v, want the request itself", inner.marshaled)
+	want, err := proto.Marshal(in)
+	if err != nil {
+		t.Fatalf("reference marshal: %v", err)
 	}
-	if got := b.ReadOnlyData(); len(got) != 1 || got[0] != 0x01 {
-		t.Errorf("ReadOnlyData = %v, want the embedded codec's bytes", got)
+	if got := b.ReadOnlyData(); string(got) != string(want) {
+		t.Errorf("bytes = %x, want %x", got, want)
+	}
+
+	var out api.EchoRequest
+	if err := codec.Unmarshal(b, &out); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if out.Message != "hi" {
+		t.Errorf("message = %q, want hi", out.Message)
 	}
 	b.Free()
 }
 
-// TestEmptyCodecNameComesFromTheEmbeddedCodec covers lookup: an entry advertises
-// the name its underlying encoding.Codec reports.
-func TestEmptyCodecNameComesFromTheEmbeddedCodec(t *testing.T) {
-	c := &emptyCodec{&byteCodec{name: "custom"}}
-	if got := c.Name(); got != "custom" {
-		t.Errorf("Name = %q, want custom", got)
+// TestDefaultCodecRefusesAValueItCannotEncode covers the guard: anything that is
+// not a proto.Message is refused in both directions rather than encoded some
+// other way.
+func TestDefaultCodecRefusesAValueItCannotEncode(t *testing.T) {
+	codec := &defaultCodec{}
+
+	if _, err := codec.Marshal("text"); err == nil {
+		t.Error("Marshal accepted a string")
+	} else if c := status.Code(err); c != codes.Unimplemented {
+		t.Errorf("Marshal error code = %v, want Unimplemented", c)
+	}
+
+	b := defaultBuffer([]byte("text"))
+	if err := codec.Unmarshal(b, new(string)); err == nil {
+		t.Error("Unmarshal accepted a *string")
+	} else if c := status.Code(err); c != codes.Unimplemented {
+		t.Errorf("Unmarshal error code = %v, want Unimplemented", c)
 	}
 }
 
-// TestEmptyCodecMarshalKeepsTheInterfaceNonNilOnError covers the shape callers
-// depend on: the concrete type emptyBuffer keeps the interface non-nil even when
-// the embedded codec failed and the bytes are nil.
-func TestEmptyCodecMarshalKeepsTheInterfaceNonNilOnError(t *testing.T) {
-	c := &emptyCodec{&byteCodec{name: "custom", err: status.Internal.Err()}}
-	b, err := c.Marshal(&api.Empty{})
-	if statusCode(err) != codes.Internal {
-		t.Fatalf("Marshal code = %v, want Internal (err = %v)", statusCode(err), err)
+// TestDefaultCodecMarshalIsAFreshBuffer covers the pool discipline: two marshals
+// of the same message hand out two buffers, so freeing one never disturbs the
+// other.
+func TestDefaultCodecMarshalIsAFreshBuffer(t *testing.T) {
+	codec := &defaultCodec{}
+	in := &api.EchoRequest{Message: "hi"}
+
+	b1, err := codec.Marshal(in)
+	if err != nil {
+		t.Fatalf("first Marshal: %v", err)
 	}
-	if b == nil {
-		t.Error("Marshal returned a nil Buffer alongside the error")
+	b2, err := codec.Marshal(in)
+	if err != nil {
+		t.Fatalf("second Marshal: %v", err)
+	}
+	first := string(append([]byte(nil), b1.ReadOnlyData()...))
+	b1.Free()
+	if got := string(b2.ReadOnlyData()); got != first {
+		t.Errorf("second buffer = %q after the first was freed, want %q", got, first)
+	}
+	b2.Free()
+}
+
+// TestEmptyBufferFreeDoesNothing covers the wrapper around bytes the pool never
+// owned: Free is a no-op, and the bytes stay readable.
+func TestEmptyBufferFreeDoesNothing(t *testing.T) {
+	b := emptyBuffer([]byte("bytes"))
+	b.Free()
+	if got := string(b.ReadOnlyData()); got != "bytes" {
+		t.Errorf("bytes after Free = %q, want bytes", got)
 	}
 }
 
-// TestEmptyCodecUnmarshalPassesTheBytes covers the decode side: the embedded
-// codec receives the buffer's bytes and ownership stays with the caller.
-func TestEmptyCodecUnmarshalPassesTheBytes(t *testing.T) {
-	c := &emptyCodec{&byteCodec{name: "custom"}}
-	b := newCountedBuffer([]byte{0x01, 0x02})
-	if err := c.Unmarshal(b, &api.EchoRequest{}); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	if b.frees != 0 {
-		t.Errorf("buffer freed %d times, want 0: Unmarshal only reads", b.frees)
-	}
-}
+// TestEmptyCodecDelegatesEveryValue covers the wrapper a registered codec goes
+// through: proto included, every value reaches the embedded codec, and the result
+// is a buffer Free cannot hand back to the pool.
+func TestEmptyCodecDelegatesEveryValue(t *testing.T) {
+	inner := &upperCodec{}
+	codec := &emptyCodec{inner}
 
-// TestProcessWideRegistryLowercasesTheKey covers the insert side of the
-// process-wide registry: a codec registered under a mixed-case name is found by
-// its lowercase spelling, which is the form a header carries.
-func TestProcessWideRegistryLowercasesTheKey(t *testing.T) {
-	name := "test-lowercase"
-	RegisterCodec(&fixedCodec{name: "Test-LowerCase"})
-	if got := GetCodec(name); got == nil {
-		t.Fatalf("GetCodec(%q) = nil, want the registered codec", name)
-	} else if got.Name() != "Test-LowerCase" {
-		t.Errorf("registered Name = %q, want the original spelling", got.Name())
+	if got := codec.Name(); got != "TEST-Upper" {
+		t.Errorf("Name = %q, want TEST-Upper", got)
 	}
-	if got := GetCodec("Test-LowerCase"); got != nil {
-		t.Errorf("GetCodec of the original spelling = %v, want nil: the map holds lowercase keys", got)
+	if _, err := codec.Marshal(&api.EchoRequest{Message: "hi"}); err != nil {
+		t.Fatalf("Marshal: %v", err)
 	}
-}
-
-// TestProcessWideRegistryReplacesAnEarlierEntry covers the documented last-wins
-// rule.
-func TestProcessWideRegistryReplacesAnEarlierEntry(t *testing.T) {
-	name := "test-replace"
-	RegisterCodec(&fixedCodec{name: name, marshal: []byte{0x01}})
-	RegisterCodec(&fixedCodec{name: name, marshal: []byte{0x02}})
-	got := GetCodec(name)
-	if got == nil {
-		t.Fatal("GetCodec returned nil after two registrations")
+	if len(inner.marshalled) != 1 {
+		t.Errorf("embedded Marshal calls = %d, want 1", len(inner.marshalled))
 	}
-	b, err := got.Marshal(&api.Empty{})
+	b, err := codec.Marshal("anything")
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	if string(b.ReadOnlyData()) != "\x02" {
-		t.Errorf("bytes = %x, want 02: the later registration wins", b.ReadOnlyData())
+	if _, ok := b.(emptyBuffer); !ok {
+		t.Errorf("buffer is %T, want emptyBuffer", b)
+	}
+	b.Free()
+
+	var out api.EchoResponse
+	if err := codec.Unmarshal(emptyBuffer([]byte("stub")), &out); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if inner.unmarshals.Load() != 1 {
+		t.Errorf("embedded Unmarshal calls = %d, want 1", inner.unmarshals.Load())
 	}
 }
 
-// TestProcessWideRegistryMissReturnsNil covers the lookup miss: the process-wide
-// registry reports nothing rather than substituting an entry.
-func TestProcessWideRegistryMissReturnsNil(t *testing.T) {
-	if got := GetCodec("test-never-registered"); got != nil {
-		t.Errorf("GetCodec = %v, want nil", got)
+// TestEmptyCodecReportsTheEmbeddedError covers the failure path: an encoding that
+// refuses a value keeps its error, and the buffer it returns is still a non-nil
+// interface over emptyBuffer.
+func TestEmptyCodecReportsTheEmbeddedError(t *testing.T) {
+	codec := &emptyCodec{failingCodec{}}
+	b, err := codec.Marshal("anything")
+	if err == nil {
+		t.Fatal("Marshal succeeded through a failing codec")
+	}
+	if !errors.Is(err, status.Internal.Err()) {
+		t.Errorf("Marshal error = %v, want the embedded status", err)
+	}
+	if b == nil {
+		t.Fatal("Marshal returned a nil Buffer")
+	}
+	if len(b.ReadOnlyData()) != 0 {
+		t.Errorf("failed Marshal returned %d bytes, want none", len(b.ReadOnlyData()))
+	}
+	if err := codec.Unmarshal(emptyBuffer(nil), "anything"); !errors.Is(err, status.Internal.Err()) {
+		t.Errorf("Unmarshal error = %v, want the embedded status", err)
+	}
+}
+
+// TestRegisterCodecKeysByNameLowercased covers the process-wide registry: the key
+// is the lowercased name, and a lookup has to use that spelling.
+func TestRegisterCodecKeysByNameLowercased(t *testing.T) {
+	codec := &namedCodec{name: "TEST-Upper"}
+	RegisterCodec(codec)
+
+	if got := GetCodec("test-upper"); got != Codec(codec) {
+		t.Errorf("GetCodec(lowercased) = %v, want the registered codec", got)
+	}
+	if got := GetCodec("TEST-Upper"); got != nil {
+		t.Errorf("GetCodec(as registered) = %v, want nil", got)
+	}
+}
+
+// TestRegisterCodecReplacesUnderTheSameName covers the overwrite: a later
+// registration under the same lowercased key wins, and the earlier one is gone.
+func TestRegisterCodecReplacesUnderTheSameName(t *testing.T) {
+	first := &namedCodec{name: "TEST-Upper"}
+	second := &namedCodec{name: "TEST-Upper"}
+	RegisterCodec(first)
+	RegisterCodec(second)
+
+	if got := GetCodec("test-upper"); got != Codec(second) {
+		t.Errorf("GetCodec = %v, want the later registration", got)
+	}
+}
+
+// TestGetCodecReportsAMiss covers the miss: an unknown subtype resolves to nil
+// instead of a substitute.
+func TestGetCodecReportsAMiss(t *testing.T) {
+	if got := GetCodec("TEST-Unknown"); got != nil {
+		t.Errorf("GetCodec(unknown) = %v, want nil", got)
 	}
 }

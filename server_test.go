@@ -29,7 +29,7 @@ var _ grpc.ServiceRegistrar = (*Server)(nil)
 // Server point at the same ServerOptions, so a registration reaches the handler
 // that serves connections.
 func TestNewServerWiresHandlerAndRegistrar(t *testing.T) {
-	s := NewServer(WithServerBufSize(0))
+	s := NewServer()
 	handler, ok := s.Handler.(*transport.ServerOptions)
 	if !ok {
 		t.Fatalf("Handler is %T, want *transport.ServerOptions", s.Handler)

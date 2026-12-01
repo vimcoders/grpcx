@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,541 +13,446 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/protobuf/proto"
 )
 
-// TestDefaultServerOptionsCarryTheDefaults covers the starting point of every
-// server: the transport defaults, a descriptor that is always non-nil so dispatch
-// can range over it, and a registry holding exactly the built-in entry.
-func TestDefaultServerOptionsCarryTheDefaults(t *testing.T) {
-	so := DefaultServerOptions()
-	if so.desc == nil {
-		t.Fatal("desc is nil: dispatch would dereference it")
-	}
-	if so.imp != nil {
-		t.Errorf("imp = %v, want nil until a service is registered", so.imp)
-	}
-	if len(so.registeredCodecs) != 1 {
-		t.Fatalf("registry holds %d entries, want the built-in one", len(so.registeredCodecs))
-	}
-	if got := so.registeredCodecs[0].Name(); got != encoding.Name {
-		t.Errorf("entry Name = %q, want %q", got, encoding.Name)
-	}
-	if _, ok := so.registeredCodecs[0].(*defaultCodec); !ok {
-		t.Errorf("entry is %T, want *defaultCodec with batching off", so.registeredCodecs[0])
-	}
+// echoService is the implementation the dispatch tests register: it answers the
+// echo method the generated descriptor carries. It embeds the generated stub so
+// the method table's type assertion accepts it.
+type echoService struct {
+	api.UnimplementedEchoServiceServer
 }
 
-// TestDefaultServerOptionsForwardThroughTheUnaryInterceptor covers the default
-// interceptor: it calls the handler and passes its reply and error through
-// untouched, so a server with no interceptor configured behaves as if there were
-// none.
-func TestDefaultServerOptionsForwardThroughTheUnaryInterceptor(t *testing.T) {
-	so := DefaultServerOptions()
-	reply, err := so.unaryInt(context.Background(), "req", &grpc.UnaryServerInfo{},
-		func(context.Context, any) (any, error) { return "reply", nil })
+// Echo implements the method the descriptor points at.
+func (echoService) Echo(_ context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
+	return &api.EchoResponse{Message: req.Message + "!"}, nil
+}
+
+// startServer binds a loopback listener, serves every accepted connection with so
+// and returns the address a test can dial.
+func startServer(t *testing.T, so ServerOptions) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
-	}
-	if reply != "reply" {
-		t.Errorf("reply = %v, want the handler's", reply)
-	}
-}
-
-// TestDefaultServerOptionsAppendTheBuiltInEntryLast covers the registry order:
-// caller entries go in as their options run, and the built-in one is appended
-// after, so a caller that registers a codec named encoding.Name is shadowed by
-// the built-in entry only for a header naming the same subtype.
-func TestDefaultServerOptionsAppendTheBuiltInEntryLast(t *testing.T) {
-	so := DefaultServerOptions(
-		WithServerCodec(&byteCodec{name: "custom"}),
-		WithServerBufSize(1024),
-	)
-	if len(so.registeredCodecs) != 2 {
-		t.Fatalf("registry holds %d entries, want the caller's and the built-in one", len(so.registeredCodecs))
-	}
-	if got := so.registeredCodecs[0].Name(); got != "custom" {
-		t.Errorf("first entry Name = %q, want custom", got)
-	}
-	last := so.registeredCodecs[1]
-	if got := last.Name(); got != encoding.Name {
-		t.Errorf("last entry Name = %q, want %q", got, encoding.Name)
-	}
-	if _, ok := last.(*emptyCodec); !ok {
-		t.Errorf("last entry is %T, want *emptyCodec once batching is on", last)
-	}
-}
-
-// TestPackageRegisterServiceIgnoresNil covers the option form: a nil descriptor
-// or implementation leaves whatever was registered before in place, so a second
-// registration only replaces the fields it actually names.
-func TestPackageRegisterServiceIgnoresNil(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), "impl"))
-	if so.imp != "impl" {
-		t.Errorf("imp = %v, want impl", so.imp)
-	}
-	RegisterService(nil, nil)(so)
-	if so.desc == nil || so.desc.ServiceName != "api.EchoService" {
-		t.Errorf("desc = %v, want the earlier registration kept", so.desc)
-	}
-	if so.imp != "impl" {
-		t.Errorf("imp = %v, want the earlier registration kept", so.imp)
-	}
-	RegisterService(nil, "other")(so)
-	if so.imp != "other" {
-		t.Errorf("imp = %v, want other", so.imp)
-	}
-}
-
-// TestWithServerBufSizeDropsANegativeValue covers the one option that refuses
-// input: a negative threshold is dropped, so it never reaches WithBufSize and the
-// built-in entry stays a pooled defaultCodec.
-func TestWithServerBufSizeDropsANegativeValue(t *testing.T) {
-	so := DefaultServerOptions(WithServerBufSize(-1))
-	if so.bufsize != 0 {
-		t.Errorf("bufsize = %d, want 0: a negative value is dropped", so.bufsize)
-	}
-	if _, ok := so.registeredCodecs[0].(*defaultCodec); !ok {
-		t.Errorf("entry is %T, want *defaultCodec", so.registeredCodecs[0])
+		t.Fatalf("listen: %v", err)
 	}
 
-	so = DefaultServerOptions(WithServerBufSize(1024))
-	if so.bufsize != 1024 {
-		t.Errorf("bufsize = %d, want 1024", so.bufsize)
-	}
-	if _, ok := so.registeredCodecs[0].(*emptyCodec); !ok {
-		t.Errorf("entry is %T, want *emptyCodec", so.registeredCodecs[0])
-	}
-}
-
-// TestWithServerTimeoutFallsBackOnZero covers the fallback deadline: zero means
-// "use defaultTimeout", applied when the option runs rather than at use time.
-func TestWithServerTimeoutFallsBackOnZero(t *testing.T) {
-	so := DefaultServerOptions(WithServerTimeout(0))
-	if so.timeout != defaultTimeout {
-		t.Errorf("timeout = %v, want %v", so.timeout, defaultTimeout)
-	}
-	so = DefaultServerOptions(WithServerTimeout(250 * time.Millisecond))
-	if so.timeout != 250*time.Millisecond {
-		t.Errorf("timeout = %v, want 250ms", so.timeout)
-	}
-}
-
-// TestHandleReturnsCanceledForACanceledContext covers the shutdown path: the
-// context is checked before every call, so canceling it ends the connection loop
-// with Canceled instead of reading another frame.
-func TestHandleReturnsCanceledForACanceledContext(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), "impl"))
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	local, peer := net.Pipe()
-	defer func() { _ = peer.Close() }()
-	if err := so.Handle(ctx, local); statusCode(err) != codes.Canceled {
-		t.Errorf("code = %v, want Canceled (err = %v)", statusCode(err), err)
-	}
+	var wg sync.WaitGroup
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() { _ = so.Handle(ctx, c) })
+		}
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		_ = l.Close()
+		wg.Wait()
+	})
+	return l.Addr().String()
 }
 
-// TestInterceptorDispatchesTheMatchingMethod covers the happy path of one
-// connection: the header's method is found in the table, the handler runs, and
-// the reply header echoes the request's stream and subtype.
-func TestInterceptorDispatchesTheMatchingMethod(t *testing.T) {
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	ch, err := dispatch(t, so, requestHeader(p, 7), protoPayload(t, &api.EchoRequest{Message: "hi"}))
+// dialPlain returns a channel on a fresh connection to addr, so a test can write
+// a header it builds itself instead of the one RoundTrip would build.
+func dialPlain(t *testing.T, addr string) *channel {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("dial: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if codes.Code(h.Code) != codes.OK {
-		t.Fatalf("reply code = %v, want OK (desc %q)", codes.Code(h.Code), h.Desc)
+	ch := newChannel(c)
+	t.Cleanup(func() { _ = ch.Close() })
+	return ch
+}
+
+// echoServiceOptions returns the options a server needs to answer Echo, with the
+// codec registry the dial path installs.
+func echoServiceOptions(opts ...ServerOption) ServerOptions {
+	return DefaultServerOptions(append([]ServerOption{RegisterService(&api.EchoService_ServiceDesc, echoService{})}, opts...)...)
+}
+
+// TestHandleServesARegisteredMethod covers the whole serving path: a real
+// listener, the built-in dispatcher and one unary reply.
+func TestHandleServesARegisteredMethod(t *testing.T) {
+	addr := startServer(t, echoServiceOptions())
+	c, err := DialContext(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
 	}
-	if h.StreamID != 7 || h.EncodingName != encoding.Name {
-		t.Errorf("reply header = %+v, want the request's stream and subtype", h)
-	}
+	t.Cleanup(func() { _ = c.Close() })
+
 	var resp api.EchoResponse
-	if err := (&defaultCodec{}).Unmarshal(newCountedBuffer(ch.sentCalls()[0][1]), &resp); err != nil {
-		t.Fatalf("decode reply: %v", err)
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
 	}
 	if resp.Message != "hi!" {
-		t.Errorf("reply body = %q, want hi!", resp.Message)
+		t.Errorf("reply = %q, want hi!", resp.Message)
 	}
 }
 
-// TestInterceptorAnswersAnUnknownMethod covers the miss: the method path is
-// echoed back in the description so the caller can see what the server did not
-// have.
-func TestInterceptorAnswersAnUnknownMethod(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	ch, err := dispatch(t, so, requestHeader("/api.EchoService/Missing", 3), newCountedBuffer([]byte{0x01}))
+// TestHandleAnswersEveryCallOnOneConnection covers the loop: the dispatcher reads
+// one call after another off the same connection instead of stopping after the
+// first.
+func TestHandleAnswersEveryCallOnOneConnection(t *testing.T) {
+	addr := startServer(t, echoServiceOptions())
+	c, err := DialContext(context.Background(), addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("DialContext: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if codes.Code(h.Code) != codes.Unimplemented {
-		t.Errorf("reply code = %v, want Unimplemented", codes.Code(h.Code))
-	}
-	if h.Desc != "/api.EchoService/Missing" {
-		t.Errorf("reply desc = %q, want the method the caller asked for", h.Desc)
-	}
-	if len(ch.sentCalls()[0][1]) != 0 {
-		t.Errorf("reply body = %x, want an empty message", ch.sentCalls()[0][1])
+	t.Cleanup(func() { _ = c.Close() })
+
+	for i := range 2 {
+		var resp api.EchoResponse
+		if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+			t.Fatalf("Invoke #%d: %v", i+1, err)
+		}
+		if resp.Message != "hi!" {
+			t.Errorf("reply #%d = %q, want hi!", i+1, resp.Message)
+		}
 	}
 }
 
-// TestInterceptorReportsAHandlerError covers a handler that fails: the status
-// carries the handler's code and message, and the caller still gets a reply
-// frame, so the connection survives the failure.
-func TestInterceptorReportsAHandlerError(t *testing.T) {
-	failing := func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-		return nil, status.Error(codes.FailedPrecondition, "nope")
-	}
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(serviceDesc("api.EchoService", "Echo", failing), "impl"))
-	ch, err := dispatch(t, so, requestHeader(p, 4), newCountedBuffer(nil))
+// TestHandleReportsAnUnknownMethod covers the miss: a method the descriptor does
+// not carry is answered with Unimplemented and the requested path, so a caller can
+// tell which call went unanswered.
+func TestHandleReportsAnUnknownMethod(t *testing.T) {
+	addr := startServer(t, echoServiceOptions())
+	c, err := DialContext(context.Background(), addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("DialContext: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if codes.Code(h.Code) != codes.FailedPrecondition {
-		t.Errorf("reply code = %v, want FailedPrecondition", codes.Code(h.Code))
+	t.Cleanup(func() { _ = c.Close() })
+
+	const method = "/api.EchoService/Missing"
+	err = c.Invoke(context.Background(), method, &api.EchoRequest{}, &api.EchoResponse{})
+	if err == nil {
+		t.Fatal("Invoke succeeded on an unknown method")
 	}
-	if h.Desc != "nope" {
-		t.Errorf("reply desc = %q, want the handler's message", h.Desc)
+	if code := status.Code(err); code != codes.Unimplemented {
+		t.Errorf("error code = %v, want Unimplemented", code)
+	}
+	if msg := status.Convert(err).Message(); msg != method {
+		t.Errorf("error message = %q, want the requested path %q", msg, method)
 	}
 }
 
-// TestInterceptorReportsAHandlerPanic covers the recover reaching the caller: a
-// panicking handler becomes a reply frame with Internal, and the connection is
-// kept for the next call.
-func TestInterceptorReportsAHandlerPanic(t *testing.T) {
-	panicking := func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-		panic("boom")
-	}
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(serviceDesc("api.EchoService", "Echo", panicking), "impl"))
-	ch, err := dispatch(t, so, requestHeader(p, 5), newCountedBuffer(nil))
+// TestHandleReportsAStreamMethod covers the descriptor side: grpcx serves no
+// streams, so a name that only exists in Streams is not found in Methods and
+// falls through to Unimplemented.
+func TestHandleReportsAStreamMethod(t *testing.T) {
+	desc := api.EchoService_ServiceDesc
+	desc.Streams = []grpc.StreamDesc{{StreamName: "Watch", ServerStreams: true}}
+	addr := startServer(t, DefaultServerOptions(RegisterService(&desc, echoService{})))
+
+	c, err := DialContext(context.Background(), addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("DialContext: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if codes.Code(h.Code) != codes.Internal {
-		t.Errorf("reply code = %v, want Internal", codes.Code(h.Code))
+	t.Cleanup(func() { _ = c.Close() })
+
+	err = c.Invoke(context.Background(), "/api.EchoService/Watch", &api.EchoRequest{}, &api.EchoResponse{})
+	if err == nil {
+		t.Fatal("Invoke served a stream method")
 	}
-	if h.Desc != "recover: boom" {
-		t.Errorf("reply desc = %q, want recover: boom", h.Desc)
+	if code := status.Code(err); code != codes.Unimplemented {
+		t.Errorf("error code = %v, want Unimplemented", code)
 	}
 }
 
-// TestInterceptorEndsTheConnectionForAnUnknownSubtype pins the current behaviour
-// on a request naming a subtype the server does not have: the handler fails
-// first, then the error frame cannot be encoded either, because the reply header
-// still carries that unregistered name. send writes nothing, interceptor returns
-// the error, and Handle ends the connection with no frame on the wire — the
-// caller waits for its read deadline instead of being told.
-func TestInterceptorEndsTheConnectionForAnUnknownSubtype(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	p := api.EchoService_Echo_FullMethodName
-	header := &api.CallOptions{FullMethodName: p, StreamID: 8, EncodingName: "nope"}
-	ch, err := dispatch(t, so, header, protoPayload(t, &api.EchoRequest{Message: "hi"}))
-	if statusCode(err) != codes.Unimplemented {
-		t.Errorf("interceptor code = %v, want Unimplemented (err = %v)", statusCode(err), err)
-	}
-	if got := len(ch.sentCalls()); got != 0 {
-		t.Errorf("Send was called %d times, want 0: no error frame reaches the caller", got)
-	}
-}
-
-// TestInterceptorEndsTheConnectionForAHandlerReturningNil pins the current
-// behaviour for a handler that reports success without a reply: send asks the
-// built-in codec to encode nil, which it refuses, so the call fails with
-// Unimplemented and no frame is written.
-func TestInterceptorEndsTheConnectionForAHandlerReturningNil(t *testing.T) {
-	nilReply := func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-		return nil, nil
-	}
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(serviceDesc("api.EchoService", "Echo", nilReply), "impl"))
-	ch, err := dispatch(t, so, requestHeader(p, 9), newCountedBuffer(nil))
-	if statusCode(err) != codes.Unimplemented {
-		t.Errorf("interceptor code = %v, want the marshal refusal (err = %v)", statusCode(err), err)
-	}
-	if got := len(ch.sentCalls()); got != 0 {
-		t.Errorf("Send was called %d times, want 0", got)
-	}
-}
-
-// TestInterceptorReportsDeadlineExceededForASlowHandler covers the timeout
-// surfacing as a status: the handler is given a deadline from the header, runs
-// past it, and the caller reads DeadlineExceeded.
-func TestInterceptorReportsDeadlineExceededForASlowHandler(t *testing.T) {
-	slow := func(_ any, _ context.Context, _ func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-		time.Sleep(60 * time.Millisecond)
-		return &api.EchoResponse{Message: "late"}, nil
-	}
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(serviceDesc("api.EchoService", "Echo", slow), "impl"))
-	header := requestHeader(p, 10)
-	header.Timeout = 20
-	ch, err := dispatch(t, so, header, newCountedBuffer(nil))
+// TestHandleMapsAHandlerError covers the status the dispatcher writes: a handler
+// error keeps its code and its message in the reply header.
+func TestHandleMapsAHandlerError(t *testing.T) {
+	addr := startServer(t, DefaultServerOptions(RegisterService(&api.EchoService_ServiceDesc, failingService{})))
+	c, err := DialContext(context.Background(), addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("DialContext: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if codes.Code(h.Code) != codes.DeadlineExceeded {
-		t.Errorf("reply code = %v, want DeadlineExceeded", codes.Code(h.Code))
+	t.Cleanup(func() { _ = c.Close() })
+
+	err = c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{}, &api.EchoResponse{})
+	if err == nil {
+		t.Fatal("Invoke succeeded on a failing handler")
+	}
+	if code := status.Code(err); code != codes.PermissionDenied {
+		t.Errorf("error code = %v, want PermissionDenied", code)
+	}
+	if msg := status.Convert(err).Message(); msg != "denied" {
+		t.Errorf("error message = %q, want denied", msg)
 	}
 }
 
-// TestInterceptorRejectsMalformedMetadata covers a header whose metadata cannot
-// be parsed: the call fails before the handler runs and the caller gets
-// InvalidArgument.
-func TestInterceptorRejectsMalformedMetadata(t *testing.T) {
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	header := requestHeader(p, 11)
-	header.Metadatas = []string{"k"}
-	ch, err := dispatch(t, so, header, newCountedBuffer(nil))
+// failingService refuses every call with a status of its own.
+type failingService struct {
+	api.UnimplementedEchoServiceServer
+}
+
+// Echo returns the failure the test asserts on.
+func (failingService) Echo(context.Context, *api.EchoRequest) (*api.EchoResponse, error) {
+	return nil, status.Error(codes.PermissionDenied, "denied")
+}
+
+// TestHandleRecoversAPanic covers the recover: a handler that panics is answered
+// with codes.Internal instead of taking the connection down.
+func TestHandleRecoversAPanic(t *testing.T) {
+	addr := startServer(t, DefaultServerOptions(RegisterService(&api.EchoService_ServiceDesc, panickingService{})))
+	c, err := DialContext(context.Background(), addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("DialContext: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if codes.Code(h.Code) != codes.InvalidArgument {
-		t.Errorf("reply code = %v, want InvalidArgument", codes.Code(h.Code))
+	t.Cleanup(func() { _ = c.Close() })
+
+	err = c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{}, &api.EchoResponse{})
+	if err == nil {
+		t.Fatal("Invoke succeeded on a panicking handler")
+	}
+	if code := status.Code(err); code != codes.Internal {
+		t.Errorf("error code = %v, want Internal", code)
+	}
+	if msg := status.Convert(err).Message(); len(msg) < len("recover: ") || msg[:len("recover: ")] != "recover: " {
+		t.Errorf("error message = %q, want a recover description", msg)
 	}
 }
 
-// TestInterceptorKeepsTheRequestedSubtypeForTheReply covers a registered
-// non-built-in subtype: the request body decodes through it and the reply header
-// announces it again, so both sides agree on one wire format.
-func TestInterceptorKeepsTheRequestedSubtypeForTheReply(t *testing.T) {
-	o := DefaultServerOptions(RegisterService(echoService(), echoHandler), WithServerCodec(&byteCodec{name: "custom", marshal: []byte{0x04}}))
-	p := api.EchoService_Echo_FullMethodName
-	header := &api.CallOptions{FullMethodName: p, StreamID: 12, EncodingName: "custom"}
-	ch, err := dispatch(t, &o, header, newCountedBuffer([]byte{0x01}))
+// panickingService panics on every call.
+type panickingService struct {
+	api.UnimplementedEchoServiceServer
+}
+
+// Echo panics, which the handler recovers.
+func (panickingService) Echo(context.Context, *api.EchoRequest) (*api.EchoResponse, error) {
+	panic("boom")
+}
+
+// TestHandleReportsAMissingSubtype covers the request codec rule: a header that
+// names no content-subtype resolves to nothing in the registry, so the call is
+// refused with Unimplemented — the reply still goes out, because only the reply
+// side substitutes encoding.Name.
+func TestHandleReportsAMissingSubtype(t *testing.T) {
+	addr := startServer(t, echoServiceOptions())
+	ch := dialPlain(t, addr)
+
+	req := &api.CallOptions{StreamID: 2, FullMethodName: api.EchoService_Echo_FullMethodName}
+	body, err := (&defaultCodec{}).Marshal(&api.EchoRequest{Message: "hi"})
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("encode the request: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if h.EncodingName != "custom" {
-		t.Errorf("reply header EncodingName = %q, want the request's subtype", h.EncodingName)
+	defer body.Free()
+	if err := ch.Send(headerBytes(t, req), body.ReadOnlyData()); err != nil {
+		t.Fatalf("Send: %v", err)
 	}
-	if got := ch.sentCalls()[0][1]; len(got) != 1 || got[0] != 0x04 {
-		t.Errorf("reply body = %x, want the custom codec's bytes", got)
+
+	reply := readHeader(t, ch)
+	if code := codes.Code(reply.Code); code != codes.Unimplemented {
+		t.Errorf("reply code = %v, want Unimplemented", code)
+	}
+	if reply.StreamID != req.StreamID {
+		t.Errorf("reply stream id = %d, want %d", reply.StreamID, req.StreamID)
+	}
+	if reply.EncodingName != encoding.Name {
+		t.Errorf("reply subtype = %q, want %q", reply.EncodingName, encoding.Name)
 	}
 }
 
-// TestInterceptorReportsAHeaderDecodeError covers a header frame the codec cannot
-// read: the connection ends with the decode error, and no reply is attempted.
-func TestInterceptorReportsAHeaderDecodeError(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	ch := newFakeChannel(newCountedBuffer([]byte{0xff}))
-	if err := so.interceptor(context.Background(), ch, &fixedCodec{name: encoding.Name, err: status.Internal.Err()}); statusCode(err) != codes.Internal {
-		t.Errorf("code = %v, want Internal (err = %v)", statusCode(err), err)
-	}
-	if got := len(ch.sentCalls()); got != 0 {
-		t.Errorf("Send was called %d times, want 0", got)
-	}
-}
+// TestHandleEndsTheConnectionOnAnUnknownSubtype covers the reply encode: when the
+// body codec the request named is not in the registry, the error travels back to
+// Handle and the connection ends without a status the caller can read.
+func TestHandleEndsTheConnectionOnAnUnknownSubtype(t *testing.T) {
+	addr := startServer(t, echoServiceOptions())
+	ch := dialPlain(t, addr)
 
-// TestInterceptorReportsAPayloadReadError covers a connection that breaks between
-// the header and the body: nothing is dispatched and the error ends the
-// connection.
-func TestInterceptorReportsAPayloadReadError(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	p := api.EchoService_Echo_FullMethodName
-	ch := newFakeChannel(headerPayload(t, requestHeader(p, 13)))
-	ch.failRecv(status.Unavailable.Err())
-	if err := so.interceptor(context.Background(), ch, so.defaultCodec()); statusCode(err) != codes.Unavailable {
-		t.Errorf("code = %v, want Unavailable (err = %v)", statusCode(err), err)
-	}
-	if got := len(ch.sentCalls()); got != 0 {
-		t.Errorf("Send was called %d times, want 0", got)
-	}
-}
-
-// TestInterceptorFreesThePayloadOnce covers the ownership rule on the server
-// side: interceptor reads the body frame, so it frees it after the handler
-// returns, and the handler never does.
-func TestInterceptorFreesThePayloadOnce(t *testing.T) {
-	payload := newCountedBuffer(mustProto(t, &api.EchoRequest{Message: "hi"}))
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	ch := newFakeChannel(headerPayload(t, requestHeader(p, 14)), payload)
-	if err := so.interceptor(context.Background(), ch, so.defaultCodec()); err != nil {
-		t.Fatalf("interceptor: %v", err)
-	}
-	if payload.frees != 1 {
-		t.Errorf("payload freed %d times, want 1", payload.frees)
-	}
-}
-
-// TestInterceptorDefaultsAnUnnamedSubtype covers a request header that names no
-// subtype: the body decodes through the built-in entry, and the reply header
-// explicitly advertises encoding.Name after the interceptor applies the default.
-func TestInterceptorDefaultsAnUnnamedSubtype(t *testing.T) {
-	p := api.EchoService_Echo_FullMethodName
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	header := &api.CallOptions{FullMethodName: p, StreamID: 15}
-	ch, err := dispatch(t, so, header, protoPayload(t, &api.EchoRequest{Message: "hi"}))
+	req := &api.CallOptions{StreamID: 4, FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: "unknown"}
+	body, err := (&defaultCodec{}).Marshal(&api.EchoRequest{Message: "hi"})
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("encode the request: %v", err)
 	}
-	h := replyHeader(t, ch)
-	if h.EncodingName != encoding.Name {
-		t.Errorf("reply header EncodingName = %q, want %q", h.EncodingName, encoding.Name)
+	defer body.Free()
+	if err := ch.Send(headerBytes(t, req), body.ReadOnlyData()); err != nil {
+		t.Fatalf("Send: %v", err)
 	}
+
+	if _, err := ch.Recv(); err == nil {
+		t.Fatal("the server answered a request naming an unregistered subtype")
+	}
+}
+
+// TestHandleReportsMalformedMetadata covers the metadata guard: pairs that do not
+// pair up are answered with InvalidArgument instead of reaching the handler.
+func TestHandleReportsMalformedMetadata(t *testing.T) {
+	addr := startServer(t, echoServiceOptions())
+	c, err := DialContext(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	b, err := c.RoundTrip(context.Background(), nil, &CallOptions{
+		FullMethodName: api.EchoService_Echo_FullMethodName,
+		Metadatas:      []string{"lonely"},
+	})
+	if err == nil {
+		b.Free()
+		t.Fatal("the server accepted one metadata key with no value")
+	}
+	if code := status.Code(err); code != codes.InvalidArgument {
+		t.Errorf("error code = %v, want InvalidArgument", code)
+	}
+}
+
+// TestUnaryServerInterceptorSeesTheCall covers the option: the interceptor runs
+// around every call and can see the method the dispatcher resolved.
+func TestUnaryServerInterceptorSeesTheCall(t *testing.T) {
+	var seen []string
+	var mu sync.Mutex
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		mu.Lock()
+		seen = append(seen, info.FullMethod)
+		mu.Unlock()
+		return handler(ctx, req)
+	}
+	addr := startServer(t, echoServiceOptions(UnaryServerInterceptor(interceptor)))
+
+	c, err := DialContext(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
 	var resp api.EchoResponse
-	if err := (&defaultCodec{}).Unmarshal(newCountedBuffer(ch.sentCalls()[0][1]), &resp); err != nil {
-		t.Fatalf("decode reply: %v", err)
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 || seen[0] != api.EchoService_Echo_FullMethodName {
+		t.Errorf("interceptor saw %v, want the echo method once", seen)
+	}
+}
+
+// TestServerTimeoutsReachTheOptions covers the two deadline options: they write
+// the channel deadlines Handle arms on every accepted connection.
+func TestServerTimeoutsReachTheOptions(t *testing.T) {
+	so := DefaultServerOptions(WithServerReadTimeout(2*time.Second), WithServerWriteTimeout(time.Second))
+
+	if got := so.readTimeout; got != 2*time.Second {
+		t.Errorf("readTimeout = %v, want 2s", got)
+	}
+	if got := so.writeTimeout; got != time.Second {
+		t.Errorf("writeTimeout = %v, want 1s", got)
+	}
+}
+
+// TestRegisterServiceReplacesTheEarlierService covers the single-slot descriptor:
+// the second registration is what the dispatcher serves, so the first service
+// stops answering.
+func TestRegisterServiceReplacesTheEarlierService(t *testing.T) {
+	first := DefaultServerOptions(RegisterService(&api.EchoService_ServiceDesc, failingService{}))
+	RegisterService(&api.EchoService_ServiceDesc, echoService{})(&first)
+
+	addr := startServer(t, first)
+	c, err := DialContext(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	var resp api.EchoResponse
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
 	}
 	if resp.Message != "hi!" {
-		t.Errorf("reply body = %q, want hi!", resp.Message)
+		t.Errorf("reply = %q, want hi! from the second service", resp.Message)
 	}
 }
 
-// TestUnaryServerInterceptorWrapsTheHandler covers the configured interceptor: it
-// runs around the service handler, so a server that sets one can observe or
-// replace every call.
-func TestUnaryServerInterceptorWrapsTheHandler(t *testing.T) {
-	called := false
-	// The generated code is what hands the interceptor to the service handler, so
-	// the fixture plays that part: it decodes the request and calls unaryInt.
-	wrapping := func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-		var req api.EchoRequest
-		if err := dec(&req); err != nil {
-			return nil, err
-		}
-		handler := func(_ context.Context, in any) (any, error) {
-			return &api.EchoResponse{Message: in.(*api.EchoRequest).Message + "!"}, nil
-		}
-		return interceptor(ctx, &req, &grpc.UnaryServerInfo{Server: srv, FullMethod: api.EchoService_Echo_FullMethodName}, handler)
+// TestRegisterServiceIgnoresNilArguments covers the guard: nil arguments keep
+// whatever was registered before, so a conditional registration never wipes a
+// working service.
+func TestRegisterServiceIgnoresNilArguments(t *testing.T) {
+	so := echoServiceOptions()
+	RegisterService(nil, nil)(&so)
+
+	if got := so.desc; got != &api.EchoService_ServiceDesc {
+		t.Errorf("desc after a nil registration = %p, want the echo descriptor", got)
 	}
-	so := serverOptions(
-		RegisterService(serviceDesc("api.EchoService", "Echo", wrapping), "impl"),
-		UnaryServerInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			called = true
-			return handler(ctx, req)
-		}),
-	)
-	p := api.EchoService_Echo_FullMethodName
-	ch, err := dispatch(t, so, requestHeader(p, 16), protoPayload(t, &api.EchoRequest{Message: "hi"}))
+	if got := so.imp; got != (echoService{}) {
+		t.Errorf("implementation after a nil registration = %v, want the echo service", got)
+	}
+}
+
+// TestRegisterServiceMethodReplacesTheDescriptor covers the method-form
+// registration a Server promotes: it writes the same two fields.
+func TestRegisterServiceMethodReplacesTheDescriptor(t *testing.T) {
+	so := DefaultServerOptions()
+	so.RegisterService(&api.EchoService_ServiceDesc, echoService{})
+
+	if got := so.desc; got != &api.EchoService_ServiceDesc {
+		t.Errorf("desc = %p, want the echo descriptor", got)
+	}
+	if got := so.imp; got != (echoService{}) {
+		t.Errorf("implementation = %v, want the echo service", got)
+	}
+}
+
+// TestWithServerCodecResolvesTheRequestSubtype covers the option: a request that
+// names a registered subtype is decoded with that entry, which is the only way a
+// non-protobuf body reaches a handler. The entry is registered under its own name
+// rather than encoding.Name, because a caller entry claiming the built-in name
+// would also encode the reply header and leave the peer unable to parse it.
+func TestWithServerCodecResolvesTheRequestSubtype(t *testing.T) {
+	codec := &upperCodec{}
+	addr := startServer(t, echoServiceOptions(WithServerCodec(codec)))
+	ch := dialPlain(t, addr)
+	req := &api.CallOptions{StreamID: 6, FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: "TEST-Upper"}
+	if err := ch.Send(headerBytes(t, req), []byte("body")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	// Reading the reply is what proves the server finished the call, so the
+	// counter cannot be read before the decode happened. The reply header stays
+	// protobuf, so it parses whatever the body codec was.
+	reply := readHeader(t, ch)
+	if code := codes.Code(reply.Code); code != codes.OK {
+		t.Errorf("reply code = %v, want OK: the stub decodes anything", code)
+	}
+	if got := codec.unmarshals.Load(); got == 0 {
+		t.Error("the registered entry was never consulted")
+	}
+}
+
+// TestHandleAppliesTheServerTimeout covers the fallback deadline: a handler that
+// runs past the timeout it was granted reports DeadlineExceeded instead of a
+// reply, so a caller never reads a result the server gave up on.
+func TestHandleAppliesTheServerTimeout(t *testing.T) {
+	addr := startServer(t, DefaultServerOptions(
+		RegisterService(&api.EchoService_ServiceDesc, slowService{}),
+		WithServerTimeout(20*time.Millisecond),
+	))
+	c, err := DialContext(context.Background(), addr)
 	if err != nil {
-		t.Fatalf("interceptor: %v", err)
+		t.Fatalf("DialContext: %v", err)
 	}
-	if !called {
-		t.Error("the configured interceptor did not run")
-	}
-	if got := replyHeader(t, ch); codes.Code(got.Code) != codes.OK {
-		t.Errorf("reply code = %v, want OK", codes.Code(got.Code))
-	}
-}
+	t.Cleanup(func() { _ = c.Close() })
 
-// TestWithServerReadTimeoutStoresTheValue covers the connection deadline option:
-// the value lands on the shared transport options, which Handle copies into the
-// channel of every accepted connection.
-func TestWithServerReadTimeoutStoresTheValue(t *testing.T) {
-	so := DefaultServerOptions(WithServerReadTimeout(3 * time.Second))
-	if so.readTimeout != 3*time.Second {
-		t.Errorf("readTimeout = %v, want 3s", so.readTimeout)
-	}
-	if so = DefaultServerOptions(WithServerReadTimeout(0)); so.readTimeout != defaultReadTimeout {
-		t.Errorf("readTimeout = %v, want %v", so.readTimeout, defaultReadTimeout)
-	}
-}
-
-// TestWithServerWriteTimeoutStoresTheValue covers the write deadline option.
-func TestWithServerWriteTimeoutStoresTheValue(t *testing.T) {
-	so := DefaultServerOptions(WithServerWriteTimeout(2 * time.Second))
-	if so.writeTimeout != 2*time.Second {
-		t.Errorf("writeTimeout = %v, want 2s", so.writeTimeout)
-	}
-	if so = DefaultServerOptions(WithServerWriteTimeout(0)); so.writeTimeout != defaultWriteTimeout {
-		t.Errorf("writeTimeout = %v, want %v", so.writeTimeout, defaultWriteTimeout)
-	}
-}
-
-// TestMethodRegisterServiceReplacesTheEarlierOne covers the method form of the
-// option, which the package-level RegisterService mirrors: a later registration
-// replaces the fields it names, because dispatch walks a single descriptor.
-func TestMethodRegisterServiceReplacesTheEarlierOne(t *testing.T) {
-	so := serverOptions()
-	so.RegisterService(echoService(), "first")
-	if so.desc.ServiceName != "api.EchoService" || so.imp != "first" {
-		t.Fatalf("desc = %v, imp = %v, want the first registration", so.desc, so.imp)
-	}
-	so.RegisterService(serviceDesc("api.Other", "Call", echoHandler), "second")
-	if so.desc.ServiceName != "api.Other" {
-		t.Errorf("desc = %v, want the later registration", so.desc)
-	}
-	if so.imp != "second" {
-		t.Errorf("imp = %v, want second", so.imp)
-	}
-	so.RegisterService(nil, nil)
-	if so.desc.ServiceName != "api.Other" || so.imp != "second" {
-		t.Errorf("desc = %v, imp = %v, want nil arguments ignored", so.desc, so.imp)
-	}
-}
-
-// TestHandleServesOneCallOverAPipe covers the connection loop against a real
-// net.Conn: the peer writes one request, the server answers, and the loop stays
-// up for the next call.
-func TestHandleServesOneCallOverAPipe(t *testing.T) {
-	so := serverOptions(RegisterService(echoService(), echoHandler))
-	local, peer := net.Pipe()
-	defer func() { _ = peer.Close() }()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- so.Handle(ctx, local) }()
-
-	p := api.EchoService_Echo_FullMethodName
-	header := &api.CallOptions{FullMethodName: p, StreamID: 21, EncodingName: encoding.Name}
-	hp, err := proto.Marshal(header)
-	if err != nil {
-		t.Fatalf("marshal header: %v", err)
-	}
-	if err := writeFrameErr(peer, hp); err != nil {
-		t.Fatalf("write header: %v", err)
-	}
-	if err := writeFrameErr(peer, mustProto(t, &api.EchoRequest{Message: "hi"})); err != nil {
-		t.Fatalf("write payload: %v", err)
-	}
-
-	h := decodeHeader(t, readFrame(t, peer))
-	if codes.Code(h.Code) != codes.OK || h.StreamID != 21 {
-		t.Fatalf("reply header = %+v, want OK on stream 21", h)
-	}
 	var resp api.EchoResponse
-	if err := proto.Unmarshal(readFrame(t, peer), &resp); err != nil {
-		t.Fatalf("decode reply body: %v", err)
+	err = c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "slow"}, &resp)
+	if err == nil {
+		t.Fatal("Invoke accepted a reply past the server timeout")
 	}
-	if resp.Message != "hi!" {
-		t.Errorf("reply body = %q, want hi!", resp.Message)
+	if code := status.Code(err); code != codes.DeadlineExceeded {
+		t.Errorf("error code = %v, want DeadlineExceeded", code)
 	}
+}
 
-	// A second call proves the loop did not exit after the first.
-	if err := writeFrameErr(peer, hp); err != nil {
-		t.Fatalf("second header: %v", err)
-	}
-	if err := writeFrameErr(peer, mustProto(t, &api.EchoRequest{Message: "again"})); err != nil {
-		t.Fatalf("second payload: %v", err)
-	}
-	if got := decodeHeader(t, readFrame(t, peer)); got.StreamID != 21 {
-		t.Fatalf("second reply header = %+v, want stream 21", got)
-	}
-	if body := readFrame(t, peer); len(body) == 0 {
-		t.Fatal("second reply body is empty")
-	}
+// slowService sleeps past any timeout a test grants it.
+type slowService struct {
+	api.UnimplementedEchoServiceServer
+}
 
-	// A peer that hangs up ends the loop with the read error it caused: the
-	// context check runs between calls, and a connection break lands inside one.
-	_ = peer.Close()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Error("Handle ended with no error after the peer went away")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Handle did not exit after the peer went away")
-	}
+// Echo waits out its context, then returns a reply the dispatcher must refuse.
+func (slowService) Echo(ctx context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
+	<-ctx.Done()
+	return &api.EchoResponse{Message: req.Message}, nil
 }

@@ -21,12 +21,13 @@ func (e emptyBuffer) ReadOnlyData() []byte {
 	return e
 }
 
-// defaultCodec is the built-in Codec registered while batching is off. It
-// handles proto.Message only: the message is marshalled into a pool buffer and
-// decoded with proto.Unmarshal, so Free is meaningful on every buffer it hands
-// out. Any other value is refused with Unimplemented in both directions rather
-// than encoded: a transport that wants another wire format registers a codec for
-// it, and that entry is wrapped in emptyCodec.
+// defaultCodec is the built-in Codec, the one DialContext and
+// DefaultServerOptions append under encoding.Name. It handles proto.Message
+// only: the message is marshalled into a pool buffer and decoded with
+// proto.Unmarshal, so Free is meaningful on every buffer it hands out. Any
+// other value is refused with Unimplemented in both directions rather than
+// encoded: a transport that wants another wire format registers a codec for it,
+// and that entry is wrapped in emptyCodec.
 type defaultCodec struct {
 }
 
@@ -68,10 +69,9 @@ func (c defaultCodec) Unmarshal(b Buffer, v any) error {
 
 // emptyCodec adapts any encoding.Codec to Codec without special-casing proto.
 // Every value, proto.Message included, goes through the embedded codec, and the
-// result is always an emptyBuffer. Two entries use it: the built-in one
-// defaultCodec builds while batching is on, and every codec a caller
-// registers. Either way a frame queued in the pending batch can never be handed
-// back to the pool before the flush has written it.
+// result is always an emptyBuffer. It is what RegisterCodec wraps around every
+// codec a caller registers, so bytes a custom encoding produces never reach the
+// frame pool and Free on them is a no-op.
 type emptyCodec struct {
 	encoding.Codec
 }

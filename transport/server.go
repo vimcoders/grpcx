@@ -24,42 +24,36 @@ type ServerOption func(c *ServerOptions)
 // Options shared with the client side, including the codec registry that
 // encodes replies and decodes requests.
 //
-// The registry holds the entries WithServerCodec appended plus the built-in one
-// DefaultServerOptions appends last, so the built-in entry's shape is settled by
-// the final batching threshold: emptyCodec when batching is on, defaultCodec
-// when it is off. A handler resolves its codec from the request header's
+// The registry holds the entries WithServerCodec appended plus the built-in
+// defaultCodec DefaultServerOptions appends last, which is always the pooled
+// protobuf entry. A handler resolves its codec from the request header's
 // content-subtype, so a call that names an entry the server does not have fails
-// rather than decoding with another wire format.
+// rather than decoding with another wire format; a caller entry registered
+// under encoding.Name comes before the built-in one and wins the lookup.
 //
 // ServerOptions also implements Handler, which is what serves each accepted
 // connection. The built-in handler answers unary methods only, so there is no
 // stream interceptor to configure.
 type ServerOptions struct {
 	Options
-	desc      *grpc.ServiceDesc
-	imp       any
-	unaryInt  grpc.UnaryServerInterceptor
-	streamInt grpc.StreamServerInterceptor
-	streams   map[uint32]*serverStream
+	desc     *grpc.ServiceDesc
+	imp      any
+	unaryInt grpc.UnaryServerInterceptor
 }
 
 // DefaultServerOptions returns a fresh ServerOptions for every call: the
 // standard transport options, a pass-through unary interceptor, an empty service
 // descriptor and a registry holding the built-in codec entry. opts run first and
-// the entry is appended last, so the batching threshold every option wrote is
-// already final when defaultCodec picks its shape. It is a function
-// rather than a package variable so each server owns its own registry.
+// the entry is appended last, so a caller entry registered under encoding.Name
+// is resolved before it. It is a function rather than a package variable so
+// each server owns its own registry.
 func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	st := ServerOptions{
 		Options: DefaultOptions(),
 		unaryInt: func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (reply any, err error) {
 			return handler(ctx, req)
 		},
-		streamInt: func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-			return handler(srv, stream)
-		},
-		streams: make(map[uint32]*serverStream),
-		desc:    &grpc.ServiceDesc{},
+		desc: &grpc.ServiceDesc{},
 	}
 	for _, v := range opts {
 		v(&st)
@@ -118,35 +112,13 @@ func WithServerReadTimeout(d time.Duration) ServerOption {
 	}
 }
 
-// WithServerWriteTimeout sets how long the server waits for a write to flush
+// WithServerWriteTimeout sets how long the server waits for a write to complete
 // before failing the call. Handle passes it to the frame channel of every
-// accepted connection; both the synchronous write and the batched flush arm
-// the deadline themselves. Zero falls back to defaultWriteTimeout.
+// accepted connection, where Send arms the deadline on every write.
+// Zero falls back to defaultWriteTimeout.
 func WithServerWriteTimeout(d time.Duration) ServerOption {
 	return func(so *ServerOptions) {
 		WithWriteTimeout(d)(&so.Options)
-	}
-}
-
-// WithServerBufSize applies WithBufSize to the options the built-in codec entry
-// is derived from. The entry itself is appended by DefaultServerOptions after
-// every option has run, so this option only sets the threshold: emptyCodec when
-// it ends up positive, defaultCodec otherwise.
-//
-// With batching on, emptyCodec keeps every reply — including the reply header and
-// a proto.Message body — out of the frame pool, so sender.send can free its
-// buffers when it returns without recycling bytes that are still queued for the
-// flush. With batching off, defaultCodec puts proto messages in pool buffers.
-//
-// WithBufSize stores n as given, but a negative n is dropped before it runs, so
-// the threshold keeps whatever earlier options left, which is zero unless
-// another option set it.
-func WithServerBufSize(n int) ServerOption {
-	return func(so *ServerOptions) {
-		if n < 0 {
-			return
-		}
-		WithBufSize(n)(&so.Options)
 	}
 }
 
@@ -162,9 +134,9 @@ func WithServerTimeout(d time.Duration) ServerOption {
 
 // Handle serves the connection until it breaks: it wraps the connection in a
 // channel and dispatches one call at a time through interceptor. The channel is
-// built from bufsize, readTimeout and writeTimeout only; the codec registry
-// stays with the options, and interceptor resolves each call's codec from the
-// request header before handing it to the handler.
+// built from readTimeout and writeTimeout only; the codec registry stays with
+// the options, and interceptor resolves each call's body codec from the request
+// header before handing it to the handler.
 //
 // One call at a time is by design: the wire is a single length-prefixed frame
 // stream per connection, so reads cannot run in parallel without risking a
@@ -174,8 +146,11 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	// The request header codec is the built-in one, not a registry lookup: a
 	// header is always protobuf, and only the body it announces may use the
 	// subtype's entry, which defaultMethodHandler.Handle resolves later.
-	codec := &defaultCodec{}
-	ch := newChannel(c, WithBufSize(so.bufsize), WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
+	codec, err := so.GetCodec(encoding.Name)
+	if err != nil {
+		return err
+	}
+	ch := newChannel(c, WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
 	defer stop()
@@ -217,21 +192,6 @@ func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Code
 	opt, err := decodeCallOptions(ch, codec)
 	if err != nil {
 		return err
-	}
-	for _, v := range so.desc.Streams {
-		if opt.FullMethodName != path.Join("/", so.desc.ServiceName, v.StreamName) {
-			continue
-		}
-		if _, ok := so.streams[opt.StreamID]; ok {
-			delete(so.streams, opt.StreamID)
-			return nil
-		}
-		d := defaultStreamHandler{}
-		so.streams[opt.StreamID] = d.Handle(ctx, &grpc.StreamServerInfo{})
-		return nil
-	}
-	if s, ok := so.streams[opt.StreamID]; ok {
-		return s.Handle(ctx, ch, WithCallOptions(opt))
 	}
 	b, err := ch.Recv()
 	if err != nil {

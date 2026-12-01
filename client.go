@@ -27,12 +27,12 @@ type CallOptions = transport.CallOptions
 // right to free it.
 type Buffer = transport.Buffer
 
-// MergeCallOptions merges opts into opt in the order given, so a framed call can build its
-// header from the same CallOption values a unary call takes. The merge is the
-// transport's: each non-zero field of an option overrides what an earlier one
-// put there, Metadatas accumulate, and StreamID only fills an empty slot, so a
-// header that already carries an id keeps it. opt is filled as given: no
-// default timeout or encoding is substituted here.
+// MergeCallOptions merges opts into dest in the order given, so a framed call
+// can build its header from the same CallOption values a unary call takes. The
+// merge is the transport's: each non-zero field of an option overrides what an
+// earlier one put there, Metadatas accumulate, and StreamID only fills an empty
+// slot, so a header that already carries an id keeps it. dest is filled as
+// given: no default timeout or encoding is substituted here.
 func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	transport.MergeCallOptions(dest, opts...)
 }
@@ -90,19 +90,6 @@ func WithTimeout(d time.Duration) Option {
 func WithMaxStreams(n uint32) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithMaxStreams(n))
-	}
-}
-
-// WithBufSize sets the send buffer threshold in bytes, capped by the transport
-// at its default maximum. The value is stored as given, so a non-positive n
-// leaves batching off — the default — and turns it off again when it was on.
-//
-// With batching on, the bytes handed to RoundTrip are queued by reference until
-// the connection flushes them: the caller must neither change them nor free the
-// buffer holding them before that flush.
-func WithBufSize(n int) Option {
-	return func(c *client) {
-		c.opts = append(c.opts, transport.WithBufSize(n))
 	}
 }
 

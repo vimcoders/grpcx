@@ -83,30 +83,17 @@ func WithWriteTimeout(d time.Duration) Option {
 //
 // A registered entry is always unpooled: RegisterCodec wraps it in an
 // emptyCodec, so every value it encodes, proto.Message included, is handed to c
-// and the bytes never come from the frame pool. The batching threshold does not
-// change that; it only decides the shape of the built-in entry
-// defaultCodec appends, which is what DialContext and
-// DefaultServerOptions register under encoding.Name.
+// and the bytes never come from the frame pool. The built-in entry is the
+// separate one DialContext and DefaultServerOptions append through
+// defaultCodec under encoding.Name, and it is always the pooled defaultCodec.
+// Registering under encoding.Name does not add to it: GetCodec returns the
+// first match, and every option runs before the built-in entry is appended, so
+// a caller's entry under that name is the one a call resolves — and one that
+// cannot handle proto.Message fails every call that asks for the built-in
+// format.
 func WithCodec(c encoding.Codec) Option {
 	return func(t *Options) {
 		t.RegisterCodec(c)
-	}
-}
-
-// WithBufSize sets the batching threshold in bytes, capped at
-// defaultMaxBufSize. The value is stored as given: n <= 0 writes a non-positive
-// threshold, and Send only queues a batch while the pending byte count is below
-// it, which no byte count ever is. Zero is the package default and therefore
-// also turns batching off.
-//
-// With batching on, Send queues the caller's slices by reference until the
-// flush, so a payload given to RoundTrip must neither change nor be freed
-// between Send returning nil and that flush. With batching off, the bytes are
-// already written when Send returns. The flush interval is not configurable;
-// the timer runs at defaultFlushInterval.
-func WithBufSize(n int) Option {
-	return func(c *Options) {
-		c.bufsize = min(n, defaultMaxBufSize)
 	}
 }
 
@@ -121,7 +108,6 @@ type Options struct {
 	readTimeout      time.Duration
 	writeTimeout     time.Duration
 	keepalive        time.Duration
-	bufsize          int
 	registeredCodecs []Codec
 }
 
@@ -139,15 +125,11 @@ func (o *Options) Timeout() time.Duration {
 }
 
 // defaultCodec builds the built-in entry the transport registers under
-// encoding.Name, always as a pointer so the registry holds one shape whatever
-// the threshold. With batching on it returns an emptyCodec, which keeps every
-// value off the frame pool so a frame queued in the pending batch cannot be
-// handed back before the flush has written it. With batching off it returns a
-// defaultCodec, which marshals proto messages into pooled buffers.
+// encoding.Name, always as a pointer so the registry holds one shape
+// everywhere. It is a method rather than a package value so every dialed
+// transport and every server owns an entry of its own, and it returns no error
+// because there is nothing to resolve: the built-in format is protobuf.
 func (o *Options) defaultCodec() Codec {
-	if o.bufsize > 0 {
-		return &emptyCodec{encoding.GetCodec(encoding.Name)}
-	}
 	return &defaultCodec{}
 }
 
@@ -187,20 +169,27 @@ func DefaultOptions() Options {
 	return opt
 }
 
-// client is the RoundTripper implementation: it owns the connection, the
-// stream table and the receive loop that demultiplexes responses. Invoke and
-// RoundTrip resolve encoding.Name from the embedded registry, which DialContext
-// appends the built-in entry to last through defaultCodec, so the batching
-// threshold decides whether proto messages take a pooled buffer. The receive
-// loop is the one exception: Handle decodes every reply header with a fresh
-// built-in defaultCodec instead of consulting the registry, because a header is
-// always protobuf whatever subtype the body names.
+// client is the RoundTripper implementation: it owns the connection, the call
+// table and the receive loop that demultiplexes responses. Invoke and RoundTrip
+// resolve encoding.Name from the embedded registry, which DialContext appends
+// the built-in entry to last through defaultCodec, so marshalled proto
+// messages come from the frame pool. The receive loop is the one exception:
+// Handle decodes every reply header with a fresh built-in defaultCodec instead
+// of consulting the registry, because a header is always protobuf whatever
+// subtype the body names.
+//
+// streams and unaryID are guarded by the embedded RWMutex; the deleteStream and
+// getStream paths take it per frame, so the receive loop never holds the lock
+// while a call is being handed its reply.
 type client struct {
 	Options
 	RoundTripper
 	SendCloser
-	streams  map[uint32]*clientStream
-	streamID uint32
+	streams map[uint32]*unary
+	// unaryID is the id the next call will be given: it starts at 1 and steps by
+	// two after every allocation, so calls take 1, 3, 5, … and every id stays odd.
+	// The even ids are never allocated.
+	unaryID uint32
 	sync.Once
 	sync.RWMutex
 }
@@ -217,10 +206,13 @@ func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 //
 // opts are applied twice: once inside newChannel for the connection, and once
 // here into a fresh Options so the client has its own registry. The built-in
-// entry is appended last through defaultCodec, after every option has
-// run, so the batching threshold is already final when its shape is chosen: with
-// batching on it is an emptyCodec, and a frame queued in the pending batch is
-// never handed back to the pool before the flush has written it.
+// entry is appended through defaultCodec after every option has run, so it sits
+// last in the registry: a caller entry registered under encoding.Name comes
+// first and wins the lookup.
+//
+// The receive loop runs under context.WithoutCancel(ctx): the dialing context
+// stops governing the connection once DialContext returns, and Close is what
+// takes it down.
 func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTripper, error) {
 	d := net.Dialer{
 		Timeout: defaultTimeout,
@@ -239,7 +231,8 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 	rt := &client{
 		SendCloser: ch,
 		Options:    opt,
-		streams:    make(map[uint32]*clientStream),
+		streams:    make(map[uint32]*unary),
+		unaryID:    1,
 	}
 	go func() {
 		if err := rt.Handle(context.WithoutCancel(ctx), ch); err != nil {
@@ -259,7 +252,10 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 	//
 	// The header codec is the built-in one rather than a registry lookup: a
 	// reply header is always protobuf, whatever subtype its body announces.
-	codec := &defaultCodec{}
+	codec, err := c.GetCodec(encoding.Name)
+	if err != nil {
+		return err
+	}
 	defer func() { _ = c.Close() }()
 	for {
 		select {
@@ -293,19 +289,23 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 	return s.Handle(ctx, b, WithCallOptions(opts))
 }
 
-// createStream allocates the next stream id, registers it in the stream table
-// and derives a cancellable context for it.
+// createUnary allocates the next unary id, registers the call in the table and
+// derives a cancellable context for it.
+//
+// The id is unaryID itself, so calls take 1, 3, 5, … and unaryID steps by two
+// after every allocation: the step keeps every id odd and leaves the even ones
+// unallocated. An id is only claimed when the slot is free, so a wrap past
+// MaxUint32 that lands on a live stream is refused instead of overwriting it.
 //
 // It fails with codes.ResourceExhausted once maxStreams is reached, and with
 // codes.Unavailable after Close has zeroed the limit: zero is the closed
-// marker. An id is only claimed when the slot is free, so a wrap past MaxUint32
-// that lands on a live stream is refused instead of overwriting it.
+// marker.
 //
 // Call options are ignored: Invoke and RoundTrip build and marshal the header
-// themselves. The stream context is cut at readTimeout, or at the caller's
+// themselves. The call context is cut at readTimeout, or at the caller's
 // deadline when that is nearer, so a caller deadline further out never widens
-// the stream. Options.timeout does not apply here.
-func (c *client) createStream(ctx context.Context, _ ...CallOption) (*clientStream, error) {
+// the call. Options.timeout does not apply here.
+func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*unary, error) {
 	c.Lock()
 	defer c.Unlock()
 	// maxStreams is never zero while the transport is open — WithMaxStreams
@@ -318,8 +318,7 @@ func (c *client) createStream(ctx context.Context, _ ...CallOption) (*clientStre
 	if len(c.streams) >= int(c.maxStreams) {
 		return nil, status.ResourceExhausted.Err()
 	}
-	streamID := c.streamID + 1
-	if _, ok := c.streams[streamID]; ok {
+	if _, ok := c.streams[c.unaryID]; ok {
 		return nil, status.ResourceExhausted.Err()
 	}
 	timeout := c.readTimeout
@@ -327,23 +326,23 @@ func (c *client) createStream(ctx context.Context, _ ...CallOption) (*clientStre
 		timeout = min(cmp.Or(time.Until(dl), timeout), timeout)
 	}
 	childCtx, cancel := context.WithTimeout(ctx, timeout)
-	s := clientStream{
+	u := unary{
 		ctx:          childCtx,
-		id:           streamID,
+		id:           c.unaryID,
 		Sender:       c.SendCloser,
 		cancel:       cancel,
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
 	}
-	c.streams[s.id] = &s
-	c.streamID = streamID
-	return &s, nil
+	c.streams[u.id] = &u
+	c.unaryID += 2
+	return &u, nil
 }
 
 // NewStream is not implemented: grpcx carries unary calls only, so every stream
 // request is rejected with codes.Unimplemented. The method exists to satisfy
 // grpc.ClientConnInterface; desc, method and opts are ignored.
-func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	return nil, status.Unimplemented.Err()
 }
 
@@ -356,7 +355,7 @@ func (c *client) deleteStream(id uint32) {
 }
 
 // getStream looks up the stream by id, returning nil when it is already gone.
-func (c *client) getStream(sid uint32) *clientStream {
+func (c *client) getStream(sid uint32) *unary {
 	c.RLock()
 	defer c.RUnlock()
 	return c.streams[sid]
@@ -370,9 +369,10 @@ func (c *client) getStream(sid uint32) *clientStream {
 // through ctx.
 //
 // The request buffer is freed when Invoke returns, and the header buffer when
-// RoundTrip returns. On the success path RoundTrip has already received the
-// reply, so both frames are on the wire. On an error, or under batching, a
-// frame can still be pending when its buffer goes back to the pool.
+// RoundTrip returns. RoundTrip has written both frames to the connection before
+// it returns, so on the success path the bytes are already on the wire; on an
+// error the write either completed or closed the connection, so nothing is left
+// pending on a pooled buffer.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
 	codec, err := c.Options.GetCodec(encoding.Name)
 	if err != nil {
@@ -385,7 +385,6 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 	defer b.Free()
 	response, err := c.RoundTrip(ctx, b.ReadOnlyData(), &CallOptions{
 		FullMethodName: method,
-		EncodingName:   encoding.Name,
 	})
 	if err != nil {
 		return err
@@ -409,10 +408,10 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // is freed here and comes back as a status error with that code and description.
 //
 // The header is encoded through the codec registered under encoding.Name and
-// freed on return. With batching off the write has already completed by then; with
-// batching on the header and the payload can both still sit in the pending batch.
+// freed on return; by then Send has written it, and a failure to write has
+// closed the connection rather than leaving the frames queued.
 //
-// A registry with no entry under encoding.Name is reported before the stream is
+// A registry with no entry under encoding.Name is reported before the call is
 // allocated, so a transport that never registered its built-in codec fails the
 // call instead of writing a header nothing can decode.
 func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
@@ -420,7 +419,7 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	if err != nil {
 		return nil, err
 	}
-	s, err := c.createStream(ctx)
+	s, err := c.createUnary(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -504,17 +503,17 @@ func (c *client) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close tears the transport down once: it cancels every live stream, empties
-// the stream table, then closes the connection, so a second call is a no-op.
+// Close tears the transport down once: it cancels every live call, empties
+// the call table, then closes the connection, so a second call is a no-op.
 //
-// A call in flight is woken by the stream's cancel and reports codes.Canceled —
-// codes.Unavailable when its own deadline fired first. It cannot tell whether
-// the peer ran the handler, so it does not report a result.
+// A call in flight is woken by its own cancel and reports codes.Canceled —
+// codes.Unavailable when its deadline fired first. It cannot tell whether the
+// peer ran the handler, so it does not report a result.
 //
 // The limit is then zeroed as the closed marker: WithMaxStreams never stores
-// zero, so zero can only mean closed, and createStream refuses every later
-// call with codes.Unavailable. The close error is dropped: the connection is
-// already being thrown away.
+// zero, so zero can only mean closed, and createUnary refuses every later call
+// with codes.Unavailable. The close error is dropped: the connection is already
+// being thrown away.
 func (c *client) Close() error {
 	c.Once.Do(func() {
 		defer c.SendCloser.Close()
@@ -524,7 +523,7 @@ func (c *client) Close() error {
 			_ = s.Close()
 		}
 		clear(c.streams)
-		// Zero is the closed marker, not a "no cap" request: createStream compares
+		// Zero is the closed marker, not a "no cap" request: createUnary compares
 		// against it, and WithMaxStreams can never produce it.
 		c.maxStreams = 0
 	})

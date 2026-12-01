@@ -43,17 +43,22 @@ type reply struct {
 	Buffer
 }
 
-// clientStream is the client-side state of one call: the stream id, the
-// connection that carries it, the receive slot and the cleanup hooks. It embeds
-// grpc.ClientStream so the generated stubs and the interceptor chain see the
-// surface they are typed against.
+// unary is the client-side state of one call: the stream id the frame carries,
+// the context that bounds it, the receive slot and the cleanup hooks, plus the
+// Sender the request goes out through.
 //
-// Only Context and CloseSend are implemented here, plus the internal recv.
-// SendMsg, RecvMsg, Header and Trailer fall through to the embedded interface,
-// which is never assigned, and would panic if called. Requests are written by
-// client.RoundTrip through the embedded Sender, not by a method on this type.
-type clientStream struct {
-	grpc.ClientStream
+// The embedded Options is left zero: createUnary never copies the client's
+// options into it, and nothing in the transport reads an option off a unary —
+// every per-call value is resolved by client before the call is created — so
+// the embed only rounds out the method set.
+//
+// It implements none of grpc.ClientStream: NewStream rejects every stream
+// request, so nothing is typed against this type, and there is no embedded
+// interface to fall through to. Callers get a reply only through the receive
+// slot: client.RoundTrip writes the request through the embedded Sender, then
+// parks in recv until Handle hands the frame over.
+type unary struct {
+	Options
 	Sender
 	ctx          context.Context
 	id           uint32
@@ -67,7 +72,7 @@ type clientStream struct {
 // stream frame is sent: grpcx carries unary calls only, so there is no stream
 // to terminate. The once covers deregistration, so a second CloseSend skips the
 // delete while Close stays repeatable.
-func (s *clientStream) CloseSend() error {
+func (s *unary) CloseSend() error {
 	// CloseSend always reports success, so the close error is only cleanup.
 	defer func() { _ = s.Close() }()
 	s.Once.Do(func() {
@@ -85,16 +90,11 @@ func (s *clientStream) CloseSend() error {
 // The receive slot is never closed and never read again: Handle checks the
 // stream context before it parks a reply, so a torn-down call hands the payload
 // back to the pool instead of leaving it in a slot no one will read.
-func (s *clientStream) Close() error {
+func (s *unary) Close() error {
 	if s.cancel != nil {
 		s.cancel()
 	}
 	return nil
-}
-
-// Context returns the stream context, canceled when the stream is closed.
-func (s *clientStream) Context() context.Context {
-	return s.ctx
 }
 
 // Handle receives the response payload the connection already read and hands it
@@ -108,7 +108,7 @@ func (s *clientStream) Context() context.Context {
 // A call that has already ended — the stream context is done — drops the
 // payload back to the pool, and so does an occupied slot: neither would ever
 // be read.
-func (s *clientStream) Handle(ctx context.Context, b Buffer, opts ...CallOption) error {
+func (s *unary) Handle(ctx context.Context, b Buffer, opts ...CallOption) error {
 	if s.ctx.Err() != nil {
 		b.Free()
 		return s.Close()
@@ -134,7 +134,7 @@ func (s *clientStream) Handle(ctx context.Context, b Buffer, opts ...CallOption)
 //
 // The slot is never closed today, so the !ok branch is a guard only: a recv
 // parked here is woken by the context, never by the slot.
-func (s *clientStream) recv() (*reply, error) {
+func (s *unary) recv() (*reply, error) {
 	select {
 	case <-s.ctx.Done():
 		if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
@@ -179,11 +179,12 @@ func (c *CallOptions) apply(opts *api.CallOptions) {
 	opts.EncodingName = cmp.Or(c.EncodingName, opts.EncodingName)
 }
 
-// MergeCallOptions merges opts into opt in the order given, using the same rules
-// (*CallOptions).apply follows for a single option: a non-zero field overrides
-// what an earlier one put there, Metadatas accumulate, and StreamID only fills an
-// empty slot. It substitutes no default, so the header still shows that a call
-// named no timeout or encoding, and the call site folds in its own deadline.
+// MergeCallOptions merges opts into dest in the order given, using the same
+// rules (*CallOptions).apply follows for a single option: a non-zero field
+// overrides what an earlier one put there, Metadatas accumulate, and StreamID
+// only fills an empty slot. It substitutes no default, so the header still
+// shows that a call named no timeout or encoding, and the call site folds in
+// its own deadline.
 func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	for _, o := range opts {
 		o.apply(dest)
@@ -283,10 +284,11 @@ func (d *defaultMethodHandler) Handle(ctx context.Context, b Buffer, opts ...Cal
 	timeout := min(cmp.Or(time.Duration(opt.Timeout)*time.Millisecond, d.timeout, defaultTimeout), defaultTimeout)
 	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
 	defer cancel()
-	// A header that names no content-subtype resolves to the built-in entry, the
-	// same fallback sender.send applies to the reply, so a request and its answer
-	// never disagree about the format.
-	codec, err := d.GetCodec(cmp.Or(opt.EncodingName, encoding.Name))
+	// The lookup is exact: a header that names no content-subtype resolves to
+	// nothing here and the call is refused with Unimplemented. Only the reply
+	// side normalizes an empty subtype to encoding.Name, so a request has to
+	// name an entry this registry holds.
+	codec, err := d.GetCodec(opt.EncodingName)
 	if err != nil {
 		return nil, err
 	}
@@ -317,20 +319,16 @@ type sender struct {
 // named by the merged options. Both frames are freed when send returns. The
 // stream id travels inside opts; a zero id there leaves the frame unroutable.
 //
-// The subtype is not defaulted here: the server interceptor replaces an empty
-// request subtype with encoding.Name before building the reply options. A direct
-// call with an empty or unregistered subtype fails with Unimplemented before
-// anything is written; the error travels back to the dispatcher, which ends the
-// connection.
+// A header that names a subtype this registry does not hold fails with
+// Unimplemented, and so does a header that names none: the lookup is exact, and
+// only the reply side substitutes encoding.Name for an empty subtype.
 //
 // m must be a value the body codec accepts. Nil is not one: the built-in entry
 // answers Unimplemented for it, again with nothing written.
 //
-// Freeing on return is only safe when the resolved codec hands out unpooled bytes,
-// so the body codec must never be the pooled one: under batching the registry's
-// built-in entry is an emptyCodec, and every codec a caller registers is wrapped in
-// one too. A defaultCodec under batching would put a proto header or body back in
-// the pool while its bytes were still in the batch.
+// Freeing on return is safe because Send has written every frame before it
+// returns: a pooled header or body goes back to the pool only after its bytes
+// are on the connection.
 func (s *sender) send(m any, opts ...CallOption) error {
 	opt := api.CallOptions{}
 	for _, v := range opts {
@@ -355,32 +353,4 @@ func (s *sender) send(m any, opts ...CallOption) error {
 	}
 	defer b.Free()
 	return s.Sender.Send(h.ReadOnlyData(), b.ReadOnlyData())
-}
-
-type serverStream struct {
-	grpc.ServerStream
-}
-
-func (s *serverStream) Handle(ctx context.Context, recv Recver, opts ...CallOption) error {
-	return nil
-}
-
-func (s *serverStream) Context() context.Context {
-	return nil
-}
-
-func (d *serverStream) RecvMsg(v any) error {
-	return nil
-}
-
-func (d *serverStream) SendMsg(v any) error {
-	s := sender{}
-	return s.send(v, &CallOptions{EncodingName: encoding.Name})
-}
-
-type defaultStreamHandler struct {
-}
-
-func (d *defaultStreamHandler) Handle(ctx context.Context, info *grpc.StreamServerInfo, opts ...CallOption) *serverStream {
-	return nil
 }

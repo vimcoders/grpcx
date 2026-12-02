@@ -4,10 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
+	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
@@ -30,12 +30,11 @@ import (
 // slot: client.RoundTrip writes the request through the embedded Sender, then
 // parks in recv until Handle hands the frame over.
 type unary struct {
-	ClientStream
 	Options
 	Sender
-	ctx          context.Context
 	id           uint32
 	c            chan *reply
+	ctx          context.Context
 	cancel       context.CancelFunc
 	deleteStream func(id uint32)
 	sync.Once
@@ -81,7 +80,7 @@ func (s *unary) Close() error {
 // A call that has already ended — the stream context is done — drops the
 // payload back to the pool, and so does an occupied slot: neither would ever
 // be read.
-func (s *unary) Handle(ctx context.Context, b Buffer, opts ...CallOption) error {
+func (s *unary) Awake(ctx context.Context, b Buffer, opts ...CallOption) error {
 	if s.ctx.Err() != nil {
 		b.Free()
 		return s.Close()
@@ -158,42 +157,69 @@ type defaultUnaryHandler struct {
 // Malformed metadata is answered with codes.InvalidArgument; a handler error is
 // returned as itself and turned into the response header's status code by the
 // dispatcher; a panic is recovered with codes.Internal.
-func (d *defaultUnaryHandler) Handle(ctx context.Context, b Buffer, opts ...CallOption) (reply any, err error) {
+func (d *defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this
 	// request does not name yet: zero is codes.OK.
-	defer func() {
-		if r := recover(); r != nil {
-			reply, err = nil, status.Error(codes.Internal, fmt.Sprintf("recover: %v", r))
-		}
-	}()
-	var opt api.CallOptions
-	for _, v := range opts {
-		v.apply(&opt)
-	}
-	metadatas, err := metadata.ParsePairs(opt.Metadatas...)
+	b, err := recv.Recv()
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, nil, err
 	}
-	timeout := min(cmp.Or(time.Duration(opt.Timeout)*time.Millisecond, d.timeout, defaultTimeout), defaultTimeout)
+	defer b.Free()
+	encodingName := cmp.Or(opts.EncodingName, encoding.Name)
+	info := &CallOptions{
+		Code:           uint32(codes.OK),
+		StreamID:       opts.StreamID,
+		EncodingName:   encodingName,
+		FullMethodName: opts.FullMethodName,
+	}
+	metadatas, err := metadata.ParsePairs(opts.Metadatas...)
+	if err != nil {
+		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()
+		return &api.Empty{}, info, nil
+	}
+	timeout := min(cmp.Or(time.Duration(opts.Timeout)*time.Millisecond, d.timeout, defaultTimeout), defaultTimeout)
 	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
 	defer cancel()
 	// The lookup is exact: a header that names no content-subtype resolves to
 	// nothing here and the call is refused with Unimplemented. Only the reply
 	// side normalizes an empty subtype to encoding.Name, so a request has to
 	// name an entry this registry holds.
-	codec, err := d.GetCodec(opt.EncodingName)
+	codec, err := d.GetCodec(encodingName)
 	if err != nil {
-		return nil, status.Error(codes.Unimplemented, err.Error())
+		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()
+		return &api.Empty{}, info, nil
 	}
 	dec := func(in any) error { return codec.Unmarshal(b, in) }
-	res, err := d.Handler(d.imp, timeoutCtx, dec, d.unaryInt)
+	reply, err := d.Handler(d.imp, timeoutCtx, dec, d.unaryInt)
 	if err != nil {
-		return nil, err
+		info.Code, info.Desc = uint32(status.Code(err)), status.Convert(err).Message()
+		return &api.Empty{}, info, nil
 	}
 	if timeoutCtx.Err() != nil {
-		return nil, status.Error(codes.DeadlineExceeded, timeoutCtx.Err().Error())
+		info.Code, info.Desc = uint32(codes.DeadlineExceeded), timeoutCtx.Err().Error()
+		return &api.Empty{}, info, nil
 	}
-	return res, nil
+	return reply, info, nil
+}
+
+type defaultEmptyHandler struct {
+}
+
+func (d *defaultEmptyHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
+	b, err := recv.Recv()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer b.Free()
+	encodingName := cmp.Or(opts.EncodingName, encoding.Name)
+	info := &CallOptions{
+		Code:           uint32(codes.Unimplemented),
+		Desc:           opts.FullMethodName,
+		StreamID:       opts.StreamID,
+		EncodingName:   encodingName,
+		FullMethodName: opts.FullMethodName,
+	}
+	return &api.Empty{}, info, nil
 }

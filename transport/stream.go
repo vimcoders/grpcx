@@ -22,10 +22,11 @@ import (
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
+	"google.golang.org/grpc"
 )
 
 type clientStream struct {
-	ClientStream
+	grpc.ClientStream
 	Options
 	Sender
 	ctx          context.Context
@@ -48,7 +49,7 @@ func (s *clientStream) CloseSend() error {
 	return nil
 }
 
-func (s *clientStream) Handle(ctx context.Context, b Buffer, opts ...CallOption) error {
+func (s *clientStream) Awake(ctx context.Context, b Buffer, opts ...CallOption) error {
 	if s.ctx.Err() != nil {
 		b.Free()
 		return s.Close()

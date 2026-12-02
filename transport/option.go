@@ -7,6 +7,7 @@ import (
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
+	"google.golang.org/grpc/codes"
 )
 
 // CallOptions is the concrete CallOption: each non-zero field overrides its
@@ -59,11 +60,11 @@ func decodeCallOptions(recv Recver, codec Codec) (*api.CallOptions, error) {
 		return nil, err
 	}
 	defer p.Free()
-	var header api.CallOptions
-	if err := codec.Unmarshal(p, &header); err != nil {
-		return nil, err
+	var opts api.CallOptions
+	if err := codec.Unmarshal(p, &opts); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return &header, nil
+	return &opts, nil
 }
 
 // WithCallOptions turns an already decoded request header into a CallOption,
@@ -203,7 +204,7 @@ func (o *Options) GetCodec(contentSubtype string) (Codec, error) {
 			return v, nil
 		}
 	}
-	return nil, status.Unimplemented.Err()
+	return nil, status.Error(codes.Unimplemented, contentSubtype)
 }
 
 // DefaultOptions returns the transport configuration with every field set to

@@ -171,8 +171,7 @@ type CallOption interface {
 	apply(*api.CallOptions)
 }
 
-type ClientStream interface {
-	Handle(context.Context, Buffer, ...CallOption) error
-	grpc.ClientStream
+type AwakeCloser interface {
+	Awake(context.Context, Buffer, ...CallOption) error
 	io.Closer
 }

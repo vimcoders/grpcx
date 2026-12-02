@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"cmp"
 	"context"
 	"net"
 	"path"
@@ -13,7 +12,6 @@ import (
 	"github.com/vimcoders/grpcx/encoding"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 )
 
 // ServerOption configures a ServerOptions.
@@ -150,23 +148,28 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	// under encoding.Name overrides the built-in protobuf codec and must be able
 	// to decode api.CallOptions. The body codec is resolved later from the
 	// content-subtype carried by that decoded header.
-	codec, err := so.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
 	ch := newChannel(c, WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
 	defer stop()
+	s := sender{
+		Options: so.Options,
+		Sender:  ch,
+	}
 	interceptor := &interceptor{
 		ServerOptions: so,
+		Codec:         so.defaultCodec(),
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			if err := interceptor.interceptor(ctx, ch, codec); err != nil {
+			reply, opt, err := interceptor.interceptor(ctx, ch)
+			if err != nil {
+				return err
+			}
+			if err := s.send(reply, opt); err != nil {
 				return err
 			}
 		}
@@ -187,6 +190,7 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
 
 type interceptor struct {
 	ServerOptions
+	Codec
 }
 
 // interceptor reads one request off the channel, resolves the target method from
@@ -212,25 +216,18 @@ type interceptor struct {
 // hold fails the encode before anything is written; the error then travels back
 // to Handle, which ends the connection, and the caller waits for its read
 // deadline instead of reading a code.
-func (i *interceptor) interceptor(ctx context.Context, ch Channel, codec Codec) error {
-	opt, err := decodeCallOptions(ch, codec)
+func (i *interceptor) interceptor(ctx context.Context, recv Recver) (any, CallOption, error) {
+	b, err := recv.Recv()
 	if err != nil {
-		return err
-	}
-	b, err := ch.Recv()
-	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer b.Free()
-	s := sender{Options: i.Options, Sender: ch}
-	encodingName := cmp.Or(opt.EncodingName, encoding.Name)
-	info := &CallOptions{
-		Code:         uint32(codes.OK),
-		StreamID:     opt.StreamID,
-		EncodingName: encodingName,
+	var opts api.CallOptions
+	if err := i.Codec.Unmarshal(b, &opts); err != nil {
+		return nil, nil, err
 	}
 	for _, v := range i.desc.Methods {
-		if opt.FullMethodName != path.Join("/", i.desc.ServiceName, v.MethodName) {
+		if opts.FullMethodName != path.Join("/", i.desc.ServiceName, v.MethodName) {
 			continue
 		}
 		d := &defaultUnaryHandler{
@@ -239,13 +236,8 @@ func (i *interceptor) interceptor(ctx context.Context, ch Channel, codec Codec) 
 			unaryInt: i.unaryInt,
 			Handler:  v.Handler,
 		}
-		reply, err := d.Handle(ctx, b, WithCallOptions(opt))
-		if err != nil {
-			info.Code, info.Desc = uint32(status.Code(err)), status.Convert(err).Message()
-			return s.send(&api.Empty{}, info)
-		}
-		return s.send(reply, info)
+		return d.Handle(ctx, recv, &opts)
 	}
-	info.Code, info.Desc = uint32(codes.Unimplemented), opt.FullMethodName
-	return s.send(&api.Empty{}, info)
+	d := &defaultEmptyHandler{}
+	return d.Handle(ctx, recv, &opts)
 }

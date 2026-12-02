@@ -49,7 +49,7 @@ type client struct {
 	Options
 	RoundTripper
 	SendCloser
-	streams map[uint32]ClientStream
+	streams map[uint32]AwakeCloser
 	// unaryID is the id the next call will be given: it starts at 1 and steps by
 	// two after every allocation, so calls take 1, 3, 5, … and every id stays odd.
 	// The even ids are never allocated.
@@ -96,7 +96,7 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 	rt := &client{
 		SendCloser: ch,
 		Options:    opt,
-		streams:    make(map[uint32]ClientStream),
+		streams:    make(map[uint32]AwakeCloser),
 		unaryID:    1,
 		streamID:   2,
 	}
@@ -153,7 +153,7 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 		b.Free()
 		return nil
 	}
-	return s.Handle(ctx, b, WithCallOptions(opts))
+	return s.Awake(ctx, b, WithCallOptions(opts))
 }
 
 // createUnary allocates the next unary id, registers the call in the table and
@@ -253,7 +253,7 @@ func (c *client) deleteStream(id uint32) {
 }
 
 // getStream looks up the stream by id, returning nil when it is already gone.
-func (c *client) getStream(sid uint32) ClientStream {
+func (c *client) getStream(sid uint32) AwakeCloser {
 	c.RLock()
 	defer c.RUnlock()
 	return c.streams[sid]

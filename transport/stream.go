@@ -111,3 +111,15 @@ func (s *clientStream) RecvMsg(v any) error {
 func (s *clientStream) Context() context.Context {
 	return s.ctx
 }
+
+type defaultStreamHandler struct {
+}
+
+func (d defaultStreamHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) error {
+	b, err := recv.Recv()
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	return nil
+}

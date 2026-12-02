@@ -215,6 +215,13 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	if err != nil {
 		return err
 	}
+	for _, v := range i.desc.Streams {
+		if opts.FullMethodName != path.Join("/", i.desc.ServiceName, v.StreamName) {
+			continue
+		}
+		d := defaultStreamHandler{}
+		return d.Handle(ctx, recv, opts)
+	}
 	for _, v := range i.desc.Methods {
 		if opts.FullMethodName != path.Join("/", i.desc.ServiceName, v.MethodName) {
 			continue

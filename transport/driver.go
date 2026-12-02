@@ -171,6 +171,7 @@ type CallOption interface {
 	apply(*api.CallOptions)
 }
 
+// awake stream
 type AwakeCloser interface {
 	Awake(context.Context, Recver, ...CallOption) error
 	io.Closer

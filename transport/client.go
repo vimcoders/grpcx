@@ -242,7 +242,15 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 // request is rejected with codes.Unimplemented. The method exists to satisfy
 // grpc.ClientConnInterface; desc, method and opts are ignored.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
-	return c.createStream(ctx, &CallOptions{FullMethodName: fullMethodName})
+	opt := &CallOptions{FullMethodName: fullMethodName}
+	s, err := c.createStream(ctx, opt)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.send(&api.Empty{}, opt); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // deleteStream removes the stream from the table so no further frame is

@@ -44,6 +44,7 @@ func (s *clientStream) CloseSend() error {
 		if s.deleteStream != nil {
 			s.deleteStream(s.id)
 		}
+		_ = s.send(&api.Empty{}, s.opts...)
 	})
 	return nil
 }
@@ -98,55 +99,55 @@ func (s *clientStream) Context() context.Context {
 	return s.ctx
 }
 
-type defaultStreamHandler struct {
-	grpc.StreamHandler
-	streamInt grpc.StreamServerInterceptor
-	imp       any
-	sender
-}
+// type defaultStreamHandler struct {
+// 	grpc.StreamHandler
+// 	streamInt grpc.StreamServerInterceptor
+// 	imp       any
+// 	sender
+// }
 
-func (d defaultStreamHandler) Handle(ctx context.Context, opts *api.CallOptions) (AwakeCloser, error) {
-	s := serverStream{
-		id:     opts.StreamID,
-		c:      make(chan Buffer, 1),
-		sender: d.sender,
-	}
-	go d.streamInt(d.imp, &s, &grpc.StreamServerInfo{}, d.StreamHandler)
-	return &s, nil
-}
+// func (d defaultStreamHandler) Handle(ctx context.Context, opts *api.CallOptions) (AwakeCloser, error) {
+// 	s := serverStream{
+// 		id:     opts.StreamID,
+// 		c:      make(chan Buffer, 1),
+// 		sender: d.sender,
+// 	}
+// 	go d.streamInt(d.imp, &s, &grpc.StreamServerInfo{}, d.StreamHandler)
+// 	return &s, nil
+// }
 
-type serverStream struct {
-	grpc.ServerStream
-	AwakeCloser
-	id uint32
-	c  chan Buffer
-	sender
-}
+// type serverStream struct {
+// 	grpc.ServerStream
+// 	AwakeCloser
+// 	id uint32
+// 	c  chan Buffer
+// 	sender
+// }
 
-func (s *serverStream) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
-	b, err := recv.Recv()
-	if err != nil {
-		return err
-	}
-	select {
-	case s.c <- b:
-		return nil
-	default:
-		b.Free()
-	}
-	return nil
-}
+// func (s *serverStream) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
+// 	b, err := recv.Recv()
+// 	if err != nil {
+// 		return err
+// 	}
+// 	select {
+// 	case s.c <- b:
+// 		return nil
+// 	default:
+// 		b.Free()
+// 	}
+// 	return nil
+// }
 
-func (s *serverStream) SendMsg(v any) error {
-	return s.send(v, &CallOptions{StreamID: s.id})
-}
+// func (s *serverStream) SendMsg(v any) error {
+// 	return s.send(v, &CallOptions{StreamID: s.id})
+// }
 
-func (s *serverStream) RecvMsg(v any) error {
-	b := <-s.c
-	defer b.Free()
-	codec, err := s.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
-	return codec.Unmarshal(b, v)
-}
+// func (s *serverStream) RecvMsg(v any) error {
+// 	b := <-s.c
+// 	defer b.Free()
+// 	codec, err := s.GetCodec(encoding.Name)
+// 	if err != nil {
+// 		return err
+// 	}
+// 	return codec.Unmarshal(b, v)
+// }

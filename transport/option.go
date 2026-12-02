@@ -97,10 +97,11 @@ func WithMaxStreams(n uint32) Option {
 }
 
 // WithTimeout sets Options.timeout, the value Options.Timeout reports. Only
-// Ping reads it, capping its budget at Keepalive(); a client stream ends at
-// WithReadTimeout or the caller's deadline, and the server clamps a handler at
-// WithServerTimeout. The header timeout comes from the caller's context
-// deadline. Zero falls back to defaultTimeout.
+// Ping reads it, capping its budget at Keepalive(). A unary call ends at
+// WithReadTimeout or the caller's earlier deadline; createStream derives a
+// cancellable context without adding either timeout. The server clamps a unary
+// handler at WithServerTimeout. The header timeout comes from the caller's
+// context deadline. Zero falls back to defaultTimeout.
 func WithTimeout(d time.Duration) Option {
 	return func(t *Options) {
 		t.timeout = cmp.Or(d, defaultTimeout)
@@ -237,8 +238,9 @@ type sender struct {
 // stream id travels inside opts; a zero id there leaves the frame unroutable.
 //
 // A header that names a subtype this registry does not hold fails with
-// Unimplemented, and so does a header that names none: the lookup is exact, and
-// only the reply side substitutes encoding.Name for an empty subtype.
+// Unimplemented. Callers normally fill the subtype first: RoundTrip and
+// createStream use encoding.Name, while defaultUnaryHandler normalizes an empty
+// request subtype before constructing its reply options.
 //
 // m must be a value the body codec accepts. Nil is not one: the built-in entry
 // answers Unimplemented for it, again with nothing written.

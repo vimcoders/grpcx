@@ -15,20 +15,14 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// unary is the client-side state of one call: the stream id the frame carries,
-// the context that bounds it, the receive slot and the cleanup hooks, plus the
-// Sender the request goes out through.
+// unary is the client-side state of one unary RPC: its odd stream id, bounded
+// context, single receive slot and cleanup hooks, plus the Sender used by
+// RoundTrip. The embedded Options remains zero because client resolves all
+// codecs and call options before creating the call.
 //
-// The embedded Options is left zero: createUnary never copies the client's
-// options into it, and nothing in the transport reads an option off a unary —
-// every per-call value is resolved by client before the call is created — so
-// the embed only rounds out the method set.
-//
-// It implements none of grpc.ClientStream: NewStream rejects every stream
-// request, so nothing is typed against this type, and there is no embedded
-// interface to fall through to. Callers get a reply only through the receive
-// slot: client.RoundTrip writes the request through the embedded Sender, then
-// parks in recv until Handle hands the frame over.
+// unary implements AwakeCloser, not grpc.ClientStream. NewStream creates a
+// clientStream instead. RoundTrip writes the request through Sender and waits in
+// recv until Awake delivers the response header options and payload.
 type unary struct {
 	Options
 	Sender
@@ -40,10 +34,10 @@ type unary struct {
 	sync.Once
 }
 
-// CloseSend deregisters the stream exactly once, then closes it. No end-of-
-// stream frame is sent: grpcx carries unary calls only, so there is no stream
-// to terminate. The once covers deregistration, so a second CloseSend skips the
-// delete while Close stays repeatable.
+// CloseSend deregisters the unary RPC exactly once, then closes it. No
+// end-of-stream frame is sent: a unary request is already complete when its one
+// payload goes out. The once covers deregistration, so a second CloseSend skips
+// the delete while Close stays repeatable.
 func (s *unary) CloseSend() error {
 	// CloseSend always reports success, so the close error is only cleanup.
 	defer func() { _ = s.Close() }()
@@ -69,17 +63,13 @@ func (s *unary) Close() error {
 	return nil
 }
 
-// Handle receives the response payload the connection already read and hands it
-// to the caller waiting in recv through the receive slot, tagged with the call
-// options the dispatcher decoded from the header frame.
+// Awake reads one response payload from recv and hands it to the caller waiting
+// in recv through the single receive slot, tagged with the decoded header
+// options. A successful handoff transfers buffer ownership to RoundTrip.
 //
-// The ctx parameter is accepted for the Handler shape and not used: the stream's
-// own context is what decides whether the call still wants a reply, and that is
-// the one this method reads.
-//
-// A call that has already ended — the stream context is done — drops the
-// payload back to the pool, and so does an occupied slot: neither would ever
-// be read.
+// ctx is accepted for dispatch symmetry and not used; s.ctx controls stream
+// lifetime. If that context has ended or the slot is occupied, Awake frees the
+// new payload, cancels the call and returns nil.
 func (s *unary) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
 	b, err := recv.Recv()
 	if err != nil {
@@ -144,23 +134,20 @@ type defaultUnaryHandler struct {
 	Handler  grpc.MethodHandler
 }
 
-// Handle decodes the request payload, applies the call metadata and the
-// deadline, and returns the handler's reply to the dispatcher, which writes it
-// back as a header frame and a payload frame. The payload buffer belongs to the
-// caller: Handle reads it through dec and never frees it.
+// Handle reads and frees one request payload, applies metadata and the deadline,
+// and returns the reply plus the response-header options for interceptor to
+// send. The payload buffer is always freed before Handle returns.
 //
 // The deadline is the first non-zero of the header timeout, WithServerTimeout
-// and defaultTimeout, capped at defaultTimeout: a header that names a timeout
-// wins over the option, and the option can only tighten the ceiling. The codec
-// for this call is resolved from the header's content-subtype, so a request
-// naming a subtype the server does not have fails before the payload is decoded;
-// the returned status is Unimplemented and retains the registry lookup error.
-// A handler that ran past its context is not allowed to claim success: the call
-// reports DeadlineExceeded instead of the reply it produced.
+// and defaultTimeout, capped at defaultTimeout. The body codec is selected by
+// the normalized content-subtype. Malformed metadata and an unknown subtype both
+// produce an api.Empty reply with codes.InvalidArgument in the returned options;
+// neither is returned as a Go error.
 //
-// Malformed metadata is answered with codes.InvalidArgument; a handler error is
-// returned as itself and turned into the response header's status code by the
-// dispatcher; a panic is recovered with codes.Internal.
+// A handler error likewise becomes an Empty reply carrying its status code and
+// message. If the handler context has expired after the handler returns, the
+// result is replaced by codes.DeadlineExceeded. Only payload read failures are
+// returned directly to the dispatcher.
 func (d defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
@@ -186,10 +173,9 @@ func (d defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.
 	timeout := min(cmp.Or(time.Duration(opts.Timeout)*time.Millisecond, d.timeout, defaultTimeout), defaultTimeout)
 	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
 	defer cancel()
-	// The lookup is exact: a header that names no content-subtype resolves to
-	// nothing here and the call is refused with Unimplemented. Only the reply
-	// side normalizes an empty subtype to encoding.Name, so a request has to
-	// name an entry this registry holds.
+	// encodingName already replaces an empty subtype with encoding.Name. A miss
+	// becomes InvalidArgument in the reply options; the payload is still freed by
+	// the deferred call and the connection remains usable.
 	codec, err := d.GetCodec(encodingName)
 	if err != nil {
 		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()

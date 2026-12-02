@@ -16,21 +16,15 @@ import (
 // ServerOption configures a ServerOptions.
 type ServerOption func(c *ServerOptions)
 
-// ServerOptions holds the options for a grpcx server: the registered service
-// descriptor and implementation, the unary interceptor and the transport
-// Options shared with the client side, including the codec registry that
-// encodes replies and decodes requests.
+// ServerOptions holds the registered service descriptor and implementation,
+// unary interceptor, reserved stream interceptor and transport Options. The
+// registry contains WithServerCodec entries followed by the built-in pooled
+// protobuf codec; first-match lookup lets a caller codec claim encoding.Name.
 //
-// The registry holds the entries WithServerCodec appended plus the built-in
-// defaultCodec DefaultServerOptions appends last, which is always the pooled
-// protobuf entry. A handler resolves its codec from the request header's
-// content-subtype, so a call that names an entry the server does not have fails
-// rather than decoding with another wire format; a caller entry registered
-// under encoding.Name comes before the built-in one and wins the lookup.
-//
-// ServerOptions also implements Handler, which is what serves each accepted
-// connection. The built-in handler answers unary methods only, so there is no
-// stream interceptor to configure.
+// ServerOptions implements Handler. Dispatch currently walks desc.Methods only,
+// so stream methods still receive codes.Unimplemented and streamInt is not
+// invoked. Request headers are always decoded by a fresh built-in defaultCodec;
+// the registry selects body codecs and sender's reply-header codec.
 type ServerOptions struct {
 	Options
 	desc      *grpc.ServiceDesc
@@ -39,12 +33,12 @@ type ServerOptions struct {
 	streamInt grpc.StreamServerInterceptor
 }
 
-// DefaultServerOptions returns a fresh ServerOptions for every call: the
-// standard transport options, a pass-through unary interceptor, an empty service
-// descriptor and a registry holding the built-in codec entry. opts run first and
-// the entry is appended last, so a caller entry registered under encoding.Name
-// is resolved before it. It is a function rather than a package variable so
-// each server owns its own registry.
+// DefaultServerOptions returns an independent ServerOptions with default
+// transport settings, pass-through unary and stream interceptors, an empty
+// service descriptor and the built-in codec appended last. The stream
+// interceptor is reserved: current dispatch never calls it. A caller codec
+// registered under encoding.Name precedes the built-in entry for body and
+// reply-header lookup, but not for request-header decoding.
 func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	st := ServerOptions{
 		Options: DefaultOptions(),
@@ -86,16 +80,12 @@ func RegisterService(sd *grpc.ServiceDesc, ss any) ServerOption {
 	}
 }
 
-// WithServerCodec registers c as another entry in the server's codec registry,
-// with the same unpooled wrapping WithCodec applies. Ordinarily c handles request
-// and reply bodies whose content-subtype is c.Name(). If c claims encoding.Name,
-// first-match lookup also makes it the codec for request and reply headers and
-// for bodies that use the default subtype.
-//
-// Handle resolves the request-header codec from encoding.Name before reading a
-// call, and sender.send resolves the reply-header codec from the same name. The
-// request body uses the subtype named by its header; the reply body copies that
-// subtype, with an empty request subtype normalized to encoding.Name.
+// WithServerCodec appends c to the server's unpooled body/reply codec registry.
+// A request body uses the header's content-subtype, with an empty subtype
+// normalized to encoding.Name; the reply body uses that same normalized name.
+// If c claims encoding.Name, first-match lookup also selects it for reply
+// headers. Request headers are the exception: Handle always decodes them with
+// the built-in defaultCodec, regardless of this registry.
 func WithServerCodec(c encoding.Codec) ServerOption {
 	return func(so *ServerOptions) {
 		WithCodec(c)(&so.Options)
@@ -143,10 +133,9 @@ func WithServerTimeout(d time.Duration) ServerOption {
 // frame boundary. Concurrency comes from connections instead — the K8s Service
 // in front of the pods fans requests out across them.
 func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
-	// Resolve the request-header codec once from the registry. A caller entry
-	// under encoding.Name overrides the built-in protobuf codec and must be able
-	// to decode api.CallOptions. The body codec is resolved later from the
-	// content-subtype carried by that decoded header.
+	// Request headers always use the built-in protobuf codec, independently of
+	// the registry. Body and reply-header codecs are resolved later through
+	// ServerOptions and sender.
 	ch := newChannel(c, WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
@@ -186,29 +175,17 @@ type interceptor struct {
 	sender sender
 }
 
-// interceptor reads one request off the channel, resolves the target method from
-// the header, and dispatches to the matching unary handler: it reads the payload
-// frame itself and hands the buffer to defaultUnaryHandler.Handle, then writes
-// the reply the handler returned.
+// interceptor reads one request header and dispatches by full method path. A
+// matching unary method is handled by defaultUnaryHandler; every other path,
+// including a stream method, is consumed by defaultEmptyHandler and answered
+// with codes.Unimplemented. The selected handler reads and frees the payload.
 //
-// A request that does not resolve to a registered unary method — an unknown
-// name, or a stream method, which grpcx does not serve — is answered with
-// codes.Unimplemented and the requested method path in the description. The
-// lookup walks the method table and compares with path.Join each entry, so it is
-// linear per request.
-//
-// Handle resolves the request-header codec from encoding.Name and passes it in.
-// The default registry supplies the built-in protobuf codec; a caller entry that
-// claims encoding.Name is used instead and must decode api.CallOptions. The body
-// codec is resolved later, from the decoded header's content-subtype, by
-// defaultUnaryHandler.Handle.
-//
-// The answer still goes through the same reply path as a success. An empty
-// request subtype is normalized to encoding.Name in the reply options, so the
-// reply header always names the body format. A subtype this registry does not
-// hold fails the encode before anything is written; the error then travels back
-// to Handle, which ends the connection, and the caller waits for its read
-// deadline instead of reading a code.
+// Codec is the request-header decoder installed by Handle, currently always the
+// built-in defaultCodec. Body lookup occurs in defaultUnaryHandler through the
+// registry. Both success and handler failure are returned as response options
+// and sent as a header/Empty-or-reply pair; sender errors propagate to Handle.
+// An unknown body subtype therefore produces codes.InvalidArgument on the wire,
+// not a connection-level dispatch error.
 func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	opts, err := decodeCallOptions(recv, i.Codec)
 	if err != nil {

@@ -42,17 +42,18 @@ import (
 // Handle resolves reply headers through the same registry entry, so a caller
 // codec registered under encoding.Name must also handle api.CallOptions.
 //
-// streams and unaryID are guarded by the embedded RWMutex; the deleteStream and
-// getStream paths take it per frame, so the receive loop never holds the lock
-// while a call is being handed its reply.
+// streams, unaryID and streamID are guarded by the embedded RWMutex. Unary RPCs
+// allocate odd ids and client streams allocate even ids from independent
+// sequences, while both kinds occupy the same table and maxStreams budget.
+// deleteStream and getStream take the lock per frame, so the receive loop never
+// holds it while a call is being handed its reply.
 type client struct {
 	Options
 	RoundTripper
 	SendCloser
 	streams map[uint32]AwakeCloser
-	// unaryID is the id the next call will be given: it starts at 1 and steps by
-	// two after every allocation, so calls take 1, 3, 5, … and every id stays odd.
-	// The even ids are never allocated.
+	// unaryID starts at 1 and streamID at 2; each advances by two after every
+	// allocation, keeping unary and non-server-streaming RPC ids disjoint.
 	streamID uint32
 	unaryID  uint32
 	sync.Once
@@ -136,9 +137,9 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 	}
 }
 
-// interceptor reads one response frame, resolves the stream by its id and hands
-// the header and payload to it. A frame whose stream is already gone is
-// discarded so the next frame stays on a boundary.
+// interceptor reads one response header, resolves its RPC by stream id and lets
+// that RPC's Awake read the payload. For an unknown id it reads and frees the
+// payload itself, keeping the connection aligned for the next header.
 func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) error {
 	opts, err := decodeCallOptions(recv, codec)
 	if err != nil {
@@ -160,9 +161,9 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 // derives a cancellable context for it.
 //
 // The id is unaryID itself, so calls take 1, 3, 5, … and unaryID steps by two
-// after every allocation: the step keeps every id odd and leaves the even ones
-// unallocated. An id is only claimed when the slot is free, so a wrap past
-// MaxUint32 that lands on a live stream is refused instead of overwriting it.
+// after every allocation. Even ids belong to createStream's independent
+// sequence. An id is only claimed when its slot is free, so a wrap past
+// MaxUint32 that lands on a live RPC is refused instead of overwriting it.
 //
 // It fails with codes.ResourceExhausted once maxStreams is reached, and with
 // codes.Unavailable after Close has zeroed the limit: zero is the closed
@@ -206,6 +207,15 @@ func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*unary, erro
 	return &u, nil
 }
 
+// createStream allocates the next even id and registers a clientStream. It
+// shares maxStreams and the stream table with unary calls, returning
+// ResourceExhausted when either budget is exhausted and Unavailable after Close.
+//
+// Unlike createUnary, it adds no read timeout: the child context only carries
+// the caller's deadline and cancellation. The client's Options and Sender are
+// copied into the embedded sender. The supplied options are retained, followed
+// by the allocated id and encoding.Name, so SendMsg emits a protobuf header and
+// body on this stream.
 func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
@@ -238,9 +248,11 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 	return &u, nil
 }
 
-// NewStream is not implemented: grpcx carries unary calls only, so every stream
-// request is rejected with codes.Unimplemented. The method exists to satisfy
-// grpc.ClientConnInterface; desc, method and opts are ignored.
+// NewStream creates a clientStream unless desc.ServerStreams is true, which is
+// rejected with codes.Unimplemented. desc must be non-nil. The full method name
+// is retained for SendMsg headers; grpc.CallOption values are accepted for
+// interface compatibility and ignored. The returned stream's Header and Trailer
+// methods are not implemented yet.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
 	if ok := desc.ServerStreams; ok {
 		return nil, status.Unimplemented.Err()

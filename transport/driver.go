@@ -31,9 +31,9 @@ const (
 	defaultMaxStreams = math.MaxUint16
 	// defaultTimeout is the default per-request timeout stored in Options, the
 	// value defaultWriteTimeout derives from, and the starting point of a ping's
-	// budget. Client streams do not run under it: they are cut at
+	// budget. Unary calls do not run under it: they are cut at
 	// defaultReadTimeout, and the server clamps a handler to WithServerTimeout.
-	// Ping caps it at defaultKeepalive.
+	// createStream adds no timeout of its own. Ping caps it at defaultKeepalive.
 	defaultTimeout = time.Second
 	// defaultReadTimeout bounds how long the reader waits for the next frame
 	// before treating the connection as dead. It must stay well above the
@@ -51,9 +51,9 @@ const (
 	defaultKeepalive = 3 * defaultTimeout
 )
 
-// RoundTripper is the client-side transport: it dials a connection, dispatches
-// unary calls over it and keeps it alive. A RoundTripper is safe for concurrent
-// use by multiple goroutines.
+// RoundTripper is the client-side transport: it dispatches unary RPCs, creates
+// supported client streams and keeps the connection alive. Implementations are
+// safe for concurrent use by multiple goroutines.
 type RoundTripper interface {
 	// RoundTrip sends p as one payload frame on a fresh stream and returns the
 	// reply payload as a Buffer the caller owns and frees. The bytes go on the
@@ -171,7 +171,11 @@ type CallOption interface {
 	apply(*api.CallOptions)
 }
 
-// AwakeCloser is a Closer that can be woken up.
+// AwakeCloser is the receive-side dispatch target for one RPC. The connection
+// decodes a header first, then Awake reads that RPC's payload from recv and
+// delivers it to the waiting caller. Close cancels the RPC and wakes its receive
+// path. Keeping payload reads inside Awake lets unary and streaming targets
+// apply their own delivery and buffer-ownership rules.
 type AwakeCloser interface {
 	Awake(context.Context, Recver, ...CallOption) error
 	io.Closer

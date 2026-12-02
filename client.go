@@ -151,9 +151,10 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	return rt.RoundTrip(ctx, b, opts...)
 }
 
-// NewStream rejects every streaming call with codes.Unimplemented: grpcx
-// carries unary calls only and offers no stream client interceptor, so there is
-// no handler to hand the call to. desc, method and opts are ignored.
+// NewStream picks a backend and delegates stream creation to it. There is no
+// stream client interceptor: ctx, desc, method and opts reach the selected
+// transport unchanged. The transport decides which descriptor shapes it
+// supports and reports codes.Unimplemented for the ones it does not.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	rt, err := c.Pick(ctx, balancer.PickInfo{})
 	if err != nil {

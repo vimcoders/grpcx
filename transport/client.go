@@ -250,6 +250,9 @@ func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMetho
 	if err := s.send(&api.Empty{}, opt); err != nil {
 		return nil, err
 	}
+	if err := s.RecvMsg(&api.Empty{}); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 

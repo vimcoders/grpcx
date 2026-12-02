@@ -276,21 +276,21 @@ func (c *client) getStream(sid uint32) AwakeCloser {
 // error the write either completed or closed the connection, so nothing is left
 // pending on a pooled buffer.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
-	timeout := c.readTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		timeout = min(cmp.Or(time.Until(dl), timeout), timeout)
-	}
-	childCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	s, err := c.createStream(childCtx, &CallOptions{FullMethodName: method})
+	codec, err := c.GetCodec(encoding.Name)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = s.CloseSend() }()
-	if err := s.SendMsg(req); err != nil {
+	b, err := codec.Marshal(req)
+	if err != nil {
 		return err
 	}
-	if err := s.RecvMsg(reply); err != nil {
+	defer b.Free()
+	result, err := c.RoundTrip(ctx, b.ReadOnlyData(), &CallOptions{FullMethodName: method})
+	if err != nil {
+		return err
+	}
+	defer result.Free()
+	if err := codec.Unmarshal(result, reply); err != nil {
 		return err
 	}
 	return nil

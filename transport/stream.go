@@ -45,6 +45,7 @@ func (s *clientStream) CloseSend() error {
 			s.deleteStream(s.id)
 		}
 		_ = s.send(&api.Empty{}, s.opts...)
+		_ = s.RecvMsg(&api.Empty{})
 	})
 	return nil
 }

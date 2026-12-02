@@ -157,7 +157,7 @@ type defaultUnaryHandler struct {
 // Malformed metadata is answered with codes.InvalidArgument; a handler error is
 // returned as itself and turned into the response header's status code by the
 // dispatcher; a panic is recovered with codes.Internal.
-func (d *defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
+func (d defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this
@@ -207,7 +207,7 @@ func (d *defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api
 type defaultEmptyHandler struct {
 }
 
-func (d *defaultEmptyHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
+func (d defaultEmptyHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	b, err := recv.Recv()
 	if err != nil {
 		return nil, nil, err
@@ -215,11 +215,11 @@ func (d *defaultEmptyHandler) Handle(ctx context.Context, recv Recver, opts *api
 	defer b.Free()
 	encodingName := cmp.Or(opts.EncodingName, encoding.Name)
 	info := &CallOptions{
-		Code:           uint32(codes.Unimplemented),
-		Desc:           opts.FullMethodName,
 		StreamID:       opts.StreamID,
 		EncodingName:   encodingName,
+		Desc:           opts.FullMethodName,
 		FullMethodName: opts.FullMethodName,
+		Code:           uint32(codes.Unimplemented),
 	}
 	return &api.Empty{}, info, nil
 }

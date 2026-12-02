@@ -152,12 +152,9 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
 	defer stop()
-	s := sender{
-		Options: so.Options,
-		Sender:  ch,
-	}
 	interceptor := &interceptor{
 		ServerOptions: so,
+		Sender:        ch,
 		Codec:         so.defaultCodec(),
 	}
 	for {
@@ -165,11 +162,7 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			reply, opt, err := interceptor.interceptor(ctx, ch)
-			if err != nil {
-				return err
-			}
-			if err := s.send(reply, opt); err != nil {
+			if err := interceptor.interceptor(ctx, ch); err != nil {
 				return err
 			}
 		}
@@ -191,6 +184,7 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
 type interceptor struct {
 	ServerOptions
 	Codec
+	Sender
 }
 
 // interceptor reads one request off the channel, resolves the target method from
@@ -216,28 +210,57 @@ type interceptor struct {
 // hold fails the encode before anything is written; the error then travels back
 // to Handle, which ends the connection, and the caller waits for its read
 // deadline instead of reading a code.
-func (i *interceptor) interceptor(ctx context.Context, recv Recver) (any, CallOption, error) {
-	b, err := recv.Recv()
+func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
+	opts, err := decodeCallOptions(recv, i.Codec)
 	if err != nil {
-		return nil, nil, err
-	}
-	defer b.Free()
-	var opts api.CallOptions
-	if err := i.Codec.Unmarshal(b, &opts); err != nil {
-		return nil, nil, err
+		return err
 	}
 	for _, v := range i.desc.Methods {
 		if opts.FullMethodName != path.Join("/", i.desc.ServiceName, v.MethodName) {
 			continue
 		}
-		d := &defaultUnaryHandler{
+		d := defaultUnaryHandler{
 			imp:      i.imp,
 			Options:  i.Options,
 			unaryInt: i.unaryInt,
 			Handler:  v.Handler,
 		}
-		return d.Handle(ctx, recv, &opts)
+		reply, info, err := d.Handle(ctx, recv, opts)
+		if err != nil {
+			return err
+		}
+		return i.send(reply, info)
 	}
-	d := &defaultEmptyHandler{}
-	return d.Handle(ctx, recv, &opts)
+	d := defaultEmptyHandler{}
+	reply, info, err := d.Handle(ctx, recv, opts)
+	if err != nil {
+		return err
+	}
+	return i.send(reply, info)
+}
+
+func (i *interceptor) send(m any, opts ...CallOption) error {
+	opt := api.CallOptions{}
+	for _, v := range opts {
+		v.apply(&opt)
+	}
+	hcodec, err := i.GetCodec(encoding.Name)
+	if err != nil {
+		return err
+	}
+	codec, err := i.GetCodec(opt.EncodingName)
+	if err != nil {
+		return err
+	}
+	h, err := hcodec.Marshal(&opt)
+	if err != nil {
+		return err
+	}
+	defer h.Free()
+	b, err := codec.Marshal(m)
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	return i.Sender.Send(h.ReadOnlyData(), b.ReadOnlyData())
 }

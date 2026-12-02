@@ -8,7 +8,6 @@ import (
 	"github.com/vimcoders/grpcx/balancer"
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
-	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
 
 	"google.golang.org/grpc"
@@ -156,7 +155,11 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 // carries unary calls only and offers no stream client interceptor, so there is
 // no handler to hand the call to. desc, method and opts are ignored.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	return nil, status.Unimplemented.Err()
+	rt, err := c.Pick(ctx, balancer.PickInfo{})
+	if err != nil {
+		return nil, err
+	}
+	return rt.NewStream(ctx, desc, method, opts...)
 }
 
 // Close closes the picker, which cancels the balancer's context. The keepalive

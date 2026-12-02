@@ -113,6 +113,14 @@ func (c *Client) Invoke(ctx context.Context, fullMethodName string, req any, rep
 // request is rejected with codes.Unimplemented. The method exists to satisfy
 // grpc.ClientConnInterface; desc, fullMethodName and opts are ignored.
 func (c *Client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	for _, v := range c.desc {
+		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
+			return path.Join("/", v.ServiceName, e.MethodName) == fullMethodName
+		}); !ok {
+			continue
+		}
+		return v.NewStream(ctx, desc, fullMethodName, opts...)
+	}
 	return nil, status.Unimplemented.Err()
 }
 

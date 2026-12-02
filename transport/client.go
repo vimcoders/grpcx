@@ -34,141 +34,6 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// Option configures the transport Options.
-type Option func(*Options)
-
-// WithMaxStreams caps how many concurrent streams a connection may carry.
-// Zero falls back to defaultMaxStreams.
-func WithMaxStreams(n uint32) Option {
-	return func(t *Options) {
-		t.maxStreams = cmp.Or(n, uint32(defaultMaxStreams))
-	}
-}
-
-// WithTimeout sets Options.timeout, the value Options.Timeout reports. Only
-// Ping reads it, capping its budget at Keepalive(); a client stream ends at
-// WithReadTimeout or the caller's deadline, and the server clamps a handler at
-// WithServerTimeout. The header timeout comes from the caller's context
-// deadline. Zero falls back to defaultTimeout.
-func WithTimeout(d time.Duration) Option {
-	return func(t *Options) {
-		t.timeout = cmp.Or(d, defaultTimeout)
-	}
-}
-
-// WithReadTimeout sets how long a channel waits for the next frame before
-// giving up on the connection. Both sides use it: ServerOptions.Handle passes
-// it to every accepted connection's channel, and the client's own channel
-// reads replies under it. Zero falls back to defaultReadTimeout.
-func WithReadTimeout(d time.Duration) Option {
-	return func(so *Options) {
-		so.readTimeout = cmp.Or(d, defaultReadTimeout)
-	}
-}
-
-// WithWriteTimeout sets how long a write may take before failing the call.
-// Both sides use it: ServerOptions.Handle passes it to every accepted
-// connection's channel, and the client's own channel writes requests under
-// it. Zero falls back to defaultWriteTimeout.
-func WithWriteTimeout(d time.Duration) Option {
-	return func(so *Options) {
-		so.writeTimeout = cmp.Or(d, defaultWriteTimeout)
-	}
-}
-
-// WithCodec registers c as another entry in the options' codec registry, keyed
-// by c.Name(), and stores it exactly as given, nil included: there is no nil
-// check, and a nil c panics the moment a value reaches it through the nil
-// interface.
-//
-// A registered entry is always unpooled: RegisterCodec wraps it in an
-// emptyCodec, so every value it encodes, proto.Message included, is handed to c
-// and the bytes never come from the frame pool. The built-in entry is the
-// separate one DialContext and DefaultServerOptions append through
-// defaultCodec under encoding.Name, and it is always the pooled defaultCodec.
-// Registering under encoding.Name does not add to it: GetCodec returns the
-// first match, and every option runs before the built-in entry is appended, so
-// a caller's entry under that name is the one a call resolves — and one that
-// cannot handle proto.Message fails every call that asks for the built-in
-// format.
-func WithCodec(c encoding.Codec) Option {
-	return func(t *Options) {
-		t.RegisterCodec(c)
-	}
-}
-
-// Options holds the transport configuration shared by the client and the
-// server sides. registeredCodecs is the registry a call resolves its codec
-// from: WithCodec appends the entries a caller asks for, and DialContext and
-// DefaultServerOptions append the built-in one through defaultCodec.
-// GetCodec looks an entry up by content-subtype.
-type Options struct {
-	maxStreams       uint32
-	timeout          time.Duration
-	readTimeout      time.Duration
-	writeTimeout     time.Duration
-	keepalive        time.Duration
-	registeredCodecs []Codec
-}
-
-// Keepalive returns the period at which an idle connection is pinged. It is
-// the fixed defaultKeepalive for every connection, not derived from a caller's
-// timeout.
-func (o *Options) Keepalive() time.Duration {
-	return o.keepalive
-}
-
-// Timeout returns the per-request timeout set by WithTimeout. Only Ping reads
-// it, and it caps the value at Keepalive().
-func (o *Options) Timeout() time.Duration {
-	return o.timeout
-}
-
-// defaultCodec builds the built-in entry the transport registers under
-// encoding.Name, always as a pointer so the registry holds one shape
-// everywhere. It is a method rather than a package value so every dialed
-// transport and every server owns an entry of its own, and it returns no error
-// because there is nothing to resolve: the built-in format is protobuf.
-func (o *Options) defaultCodec() Codec {
-	return &defaultCodec{}
-}
-
-// RegisterCodec appends codec to the registry, wrapped so every value it
-// encodes stays off the frame pool. The entry is keyed by codec.Name(), which
-// is what a request header carries as its content-subtype; entries registered
-// under the same name are not deduplicated, and GetCodec returns the first
-// match.
-func (o *Options) RegisterCodec(codec encoding.Codec) {
-	o.registeredCodecs = append(o.registeredCodecs, &emptyCodec{codec})
-}
-
-// GetCodec resolves contentSubtype to the first registered entry that advertises
-// it, compared as given: a lookup is case-sensitive even though the process-wide
-// registry lowercases names on insert. A miss reports Unimplemented rather than
-// substituting another codec, so a header naming a subtype this side does not
-// have fails instead of silently decoding with the wrong wire format.
-func (o *Options) GetCodec(contentSubtype string) (Codec, error) {
-	for _, v := range o.registeredCodecs {
-		if v.Name() == contentSubtype {
-			return v, nil
-		}
-	}
-	return nil, status.Unimplemented.Err()
-}
-
-// DefaultOptions returns the transport configuration with every field set to
-// its package default.
-func DefaultOptions() Options {
-	opt := Options{
-		timeout:      defaultTimeout,
-		maxStreams:   defaultMaxStreams,
-		readTimeout:  defaultReadTimeout,
-		writeTimeout: defaultWriteTimeout,
-		keepalive:    defaultKeepalive,
-	}
-	return opt
-}
-
 // client is the RoundTripper implementation: it owns the connection, the call
 // table and the receive loop that demultiplexes responses. Invoke and RoundTrip
 // resolve encoding.Name from the embedded registry, which DialContext appends
@@ -184,11 +49,12 @@ type client struct {
 	Options
 	RoundTripper
 	SendCloser
-	streams map[uint32]*unary
+	streams map[uint32]ClientStream
 	// unaryID is the id the next call will be given: it starts at 1 and steps by
 	// two after every allocation, so calls take 1, 3, 5, … and every id stays odd.
 	// The even ids are never allocated.
-	unaryID uint32
+	streamID uint32
+	unaryID  uint32
 	sync.Once
 	sync.RWMutex
 }
@@ -230,8 +96,9 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 	rt := &client{
 		SendCloser: ch,
 		Options:    opt,
-		streams:    make(map[uint32]*unary),
+		streams:    make(map[uint32]ClientStream),
 		unaryID:    1,
+		streamID:   2,
 	}
 	go func() {
 		if err := rt.Handle(context.WithoutCancel(ctx), ch); err != nil {
@@ -339,11 +206,42 @@ func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*unary, erro
 	return &u, nil
 }
 
+func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientStream, error) {
+	c.Lock()
+	defer c.Unlock()
+	// maxStreams is never zero while the transport is open — WithMaxStreams
+	// replaces zero with the default — so a zero limit can only come from
+	// Close, and a call on a closed transport fails instead of allocating a
+	// stream.
+	if c.maxStreams == 0 {
+		return nil, status.Unavailable.Err()
+	}
+	if len(c.streams) >= int(c.maxStreams) {
+		return nil, status.ResourceExhausted.Err()
+	}
+	if _, ok := c.streams[c.streamID]; ok {
+		return nil, status.ResourceExhausted.Err()
+	}
+	childCtx, cancel := context.WithCancel(ctx)
+	u := clientStream{
+		ctx:          childCtx,
+		id:           c.streamID,
+		Sender:       c.SendCloser,
+		cancel:       cancel,
+		deleteStream: c.deleteStream,
+		c:            make(chan *reply, 1),
+		opts:         opts,
+	}
+	c.streams[u.id] = &u
+	c.streamID += 2
+	return &u, nil
+}
+
 // NewStream is not implemented: grpcx carries unary calls only, so every stream
 // request is rejected with codes.Unimplemented. The method exists to satisfy
 // grpc.ClientConnInterface; desc, method and opts are ignored.
-func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	return nil, status.Unimplemented.Err()
+func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+	return c.createStream(ctx, &CallOptions{FullMethodName: fullMethodName})
 }
 
 // deleteStream removes the stream from the table so no further frame is
@@ -355,7 +253,7 @@ func (c *client) deleteStream(id uint32) {
 }
 
 // getStream looks up the stream by id, returning nil when it is already gone.
-func (c *client) getStream(sid uint32) *unary {
+func (c *client) getStream(sid uint32) ClientStream {
 	c.RLock()
 	defer c.RUnlock()
 	return c.streams[sid]

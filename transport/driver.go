@@ -7,6 +7,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/vimcoders/grpcx/generated/api"
 	"google.golang.org/grpc"
 )
 
@@ -152,4 +153,26 @@ type Codec interface {
 	Name() string
 	Marshal(any) (Buffer, error)
 	Unmarshal(Buffer, any) error
+}
+
+// reply is one response frame as it comes off the wire: the call options that
+// carry the status and the payload buffer, kept together because the caller
+// needs both at the same point. CallOptions holds the options the dispatcher
+// passed in, which RoundTrip folds into the reply header to read the code out.
+// Buffer is embedded so Free and ReadOnlyData reach whoever takes the frame out
+// of the receive slot.
+type reply struct {
+	CallOptions []CallOption
+	Buffer
+}
+
+// CallOption mutates the outgoing request header before it is marshalled.
+type CallOption interface {
+	apply(*api.CallOptions)
+}
+
+type ClientStream interface {
+	Handle(context.Context, Buffer, ...CallOption) error
+	grpc.ClientStream
+	io.Closer
 }

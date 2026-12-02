@@ -36,9 +36,10 @@ type ServerOption func(c *ServerOptions)
 // stream interceptor to configure.
 type ServerOptions struct {
 	Options
-	desc     *grpc.ServiceDesc
-	imp      any
-	unaryInt grpc.UnaryServerInterceptor
+	desc      *grpc.ServiceDesc
+	imp       any
+	unaryInt  grpc.UnaryServerInterceptor
+	streamInt grpc.StreamServerInterceptor
 }
 
 // DefaultServerOptions returns a fresh ServerOptions for every call: the
@@ -52,6 +53,9 @@ func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 		Options: DefaultOptions(),
 		unaryInt: func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (reply any, err error) {
 			return handler(ctx, req)
+		},
+		streamInt: func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			return handler(srv, stream)
 		},
 		desc: &grpc.ServiceDesc{},
 	}
@@ -141,7 +145,7 @@ func WithServerTimeout(d time.Duration) ServerOption {
 // stream per connection, so reads cannot run in parallel without risking a
 // frame boundary. Concurrency comes from connections instead — the K8s Service
 // in front of the pods fans requests out across them.
-func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
+func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	// Resolve the request-header codec once from the registry. A caller entry
 	// under encoding.Name overrides the built-in protobuf codec and must be able
 	// to decode api.CallOptions. The body codec is resolved later from the
@@ -154,16 +158,35 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
 	defer stop()
+	interceptor := &interceptor{
+		ServerOptions: so,
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			if err := so.interceptor(ctx, ch, codec); err != nil {
+			if err := interceptor.interceptor(ctx, ch, codec); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// RegisterService records the service description and implementation the
+// connection serves. A server holds one service: a later registration replaces
+// the earlier one, because the dispatch table has a single entry.
+func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
+	if sd != nil {
+		so.desc = sd
+	}
+	if ss != nil {
+		so.imp = ss
+	}
+}
+
+type interceptor struct {
+	ServerOptions
 }
 
 // interceptor reads one request off the channel, resolves the target method from
@@ -189,7 +212,7 @@ func (so *ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 // hold fails the encode before anything is written; the error then travels back
 // to Handle, which ends the connection, and the caller waits for its read
 // deadline instead of reading a code.
-func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Codec) error {
+func (i *interceptor) interceptor(ctx context.Context, ch Channel, codec Codec) error {
 	opt, err := decodeCallOptions(ch, codec)
 	if err != nil {
 		return err
@@ -199,21 +222,21 @@ func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Code
 		return err
 	}
 	defer b.Free()
-	s := sender{Options: so.Options, Sender: ch}
+	s := sender{Options: i.Options, Sender: ch}
 	encodingName := cmp.Or(opt.EncodingName, encoding.Name)
 	info := &CallOptions{
 		Code:         uint32(codes.OK),
 		StreamID:     opt.StreamID,
 		EncodingName: encodingName,
 	}
-	for _, v := range so.desc.Methods {
-		if opt.FullMethodName != path.Join("/", so.desc.ServiceName, v.MethodName) {
+	for _, v := range i.desc.Methods {
+		if opt.FullMethodName != path.Join("/", i.desc.ServiceName, v.MethodName) {
 			continue
 		}
 		d := &defaultUnaryHandler{
-			imp:      so.imp,
-			Options:  so.Options,
-			unaryInt: so.unaryInt,
+			imp:      i.imp,
+			Options:  i.Options,
+			unaryInt: i.unaryInt,
 			Handler:  v.Handler,
 		}
 		reply, err := d.Handle(ctx, b, WithCallOptions(opt))
@@ -225,16 +248,4 @@ func (so *ServerOptions) interceptor(ctx context.Context, ch Channel, codec Code
 	}
 	info.Code, info.Desc = uint32(codes.Unimplemented), opt.FullMethodName
 	return s.send(&api.Empty{}, info)
-}
-
-// RegisterService records the service description and implementation the
-// connection serves. A server holds one service: a later registration replaces
-// the earlier one, because the dispatch table has a single entry.
-func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
-	if sd != nil {
-		so.desc = sd
-	}
-	if ss != nil {
-		so.imp = ss
-	}
 }

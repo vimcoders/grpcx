@@ -310,7 +310,7 @@ func TestRoundTripReportsAFailedStatus(t *testing.T) {
 // that never registered its built-in entry fails the call before it allocates a
 // stream, because the peer could not decode the header anyway.
 func TestRoundTripReportsAMissingBuiltInCodec(t *testing.T) {
-	c := &client{streams: make(map[uint32]*unary)}
+	c := &client{streams: make(map[uint32]ClientStream)}
 
 	_, err := c.RoundTrip(context.Background(), []byte("body"))
 	if err == nil {

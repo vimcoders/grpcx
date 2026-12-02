@@ -172,6 +172,6 @@ type CallOption interface {
 }
 
 type AwakeCloser interface {
-	Awake(context.Context, Buffer, ...CallOption) error
+	Awake(context.Context, Recver, ...CallOption) error
 	io.Closer
 }

@@ -6,7 +6,6 @@ import (
 	"path"
 	"time"
 
-	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 
 	"github.com/vimcoders/grpcx/encoding"
@@ -154,7 +153,7 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	defer stop()
 	interceptor := &interceptor{
 		ServerOptions: so,
-		Sender:        ch,
+		sender:        sender{Options: so.Options, Sender: ch},
 		Codec:         so.defaultCodec(),
 	}
 	for {
@@ -184,7 +183,7 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
 type interceptor struct {
 	ServerOptions
 	Codec
-	Sender
+	sender sender
 }
 
 // interceptor reads one request off the channel, resolves the target method from
@@ -215,13 +214,6 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	if err != nil {
 		return err
 	}
-	for _, v := range i.desc.Streams {
-		if opts.FullMethodName != path.Join("/", i.desc.ServiceName, v.StreamName) {
-			continue
-		}
-		d := defaultStreamHandler{}
-		return d.Handle(ctx, recv, opts)
-	}
 	for _, v := range i.desc.Methods {
 		if opts.FullMethodName != path.Join("/", i.desc.ServiceName, v.MethodName) {
 			continue
@@ -236,38 +228,12 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 		if err != nil {
 			return err
 		}
-		return i.send(reply, info)
+		return i.sender.send(reply, info)
 	}
 	d := defaultEmptyHandler{}
 	reply, info, err := d.Handle(ctx, recv, opts)
 	if err != nil {
 		return err
 	}
-	return i.send(reply, info)
-}
-
-func (i *interceptor) send(m any, opts ...CallOption) error {
-	opt := api.CallOptions{}
-	for _, v := range opts {
-		v.apply(&opt)
-	}
-	hcodec, err := i.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
-	codec, err := i.GetCodec(opt.EncodingName)
-	if err != nil {
-		return err
-	}
-	h, err := hcodec.Marshal(&opt)
-	if err != nil {
-		return err
-	}
-	defer h.Free()
-	b, err := codec.Marshal(m)
-	if err != nil {
-		return err
-	}
-	defer b.Free()
-	return i.Sender.Send(h.ReadOnlyData(), b.ReadOnlyData())
+	return i.sender.send(reply, info)
 }

@@ -26,9 +26,8 @@ import (
 )
 
 type clientStream struct {
+	sender
 	grpc.ClientStream
-	Options
-	Sender
 	ctx          context.Context
 	id           uint32
 	c            chan *reply
@@ -49,7 +48,11 @@ func (s *clientStream) CloseSend() error {
 	return nil
 }
 
-func (s *clientStream) Awake(ctx context.Context, b Buffer, opts ...CallOption) error {
+func (s *clientStream) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
+	b, err := recv.Recv()
+	if err != nil {
+		return err
+	}
 	if s.ctx.Err() != nil {
 		b.Free()
 		return s.Close()
@@ -71,35 +74,18 @@ func (s *clientStream) Close() error {
 	return nil
 }
 
-func (s *clientStream) recv() (Buffer, error) {
-	select {
-	case r := <-s.c:
-		return r.Buffer, nil
-	case <-s.ctx.Done():
-		return nil, s.ctx.Err()
-	}
-}
-
 func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	opt := api.CallOptions{StreamID: s.id}
-	for _, o := range s.opts {
-		o.apply(&opt)
-	}
-	send := sender{Options: s.Options, Sender: s.Sender}
-	return send.send(v, WithCallOptions(&opt))
+	return s.send(v, &CallOptions{StreamID: s.id})
 }
 
 func (s *clientStream) RecvMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	b, err := s.recv()
-	if err != nil {
-		return err
-	}
+	b := <-s.c
 	defer b.Free()
 	codec, err := s.GetCodec(encoding.Name)
 	if err != nil {
@@ -113,13 +99,54 @@ func (s *clientStream) Context() context.Context {
 }
 
 type defaultStreamHandler struct {
+	grpc.StreamHandler
+	streamInt grpc.StreamServerInterceptor
+	imp       any
+	sender
 }
 
-func (d defaultStreamHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) error {
+func (d defaultStreamHandler) Handle(ctx context.Context, opts *api.CallOptions) (AwakeCloser, error) {
+	s := serverStream{
+		id:     opts.StreamID,
+		c:      make(chan Buffer, 1),
+		sender: d.sender,
+	}
+	go d.streamInt(d.imp, &s, &grpc.StreamServerInfo{}, d.StreamHandler)
+	return &s, nil
+}
+
+type serverStream struct {
+	grpc.ServerStream
+	AwakeCloser
+	id uint32
+	c  chan Buffer
+	sender
+}
+
+func (s *serverStream) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
 	b, err := recv.Recv()
 	if err != nil {
 		return err
 	}
-	defer b.Free()
+	select {
+	case s.c <- b:
+		return nil
+	default:
+		b.Free()
+	}
 	return nil
+}
+
+func (s *serverStream) SendMsg(v any) error {
+	return s.send(v, &CallOptions{StreamID: s.id})
+}
+
+func (s *serverStream) RecvMsg(v any) error {
+	b := <-s.c
+	defer b.Free()
+	codec, err := s.GetCodec(encoding.Name)
+	if err != nil {
+		return err
+	}
+	return codec.Unmarshal(b, v)
 }

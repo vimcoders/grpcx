@@ -144,16 +144,16 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 	if err != nil {
 		return err
 	}
-	b, err := recv.Recv()
-	if err != nil {
-		return err
-	}
 	s := c.getStream(opts.StreamID)
 	if s == nil {
-		b.Free()
+		b, err := recv.Recv()
+		if err != nil {
+			return err
+		}
+		defer b.Free()
 		return nil
 	}
-	return s.Awake(ctx, b, WithCallOptions(opts))
+	return s.Awake(ctx, recv, WithCallOptions(opts))
 }
 
 // createUnary allocates the next unary id, registers the call in the table and
@@ -224,13 +224,14 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	u := clientStream{
+		opts:         opts,
 		ctx:          childCtx,
 		id:           c.streamID,
-		Sender:       c.SendCloser,
 		cancel:       cancel,
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
-		opts:         opts,
+		Options:      c.Options,
+		Sender:       c.SendCloser,
 	}
 	c.streams[u.id] = &u
 	c.streamID += 2

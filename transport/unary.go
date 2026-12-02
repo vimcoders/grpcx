@@ -80,7 +80,11 @@ func (s *unary) Close() error {
 // A call that has already ended — the stream context is done — drops the
 // payload back to the pool, and so does an occupied slot: neither would ever
 // be read.
-func (s *unary) Awake(ctx context.Context, b Buffer, opts ...CallOption) error {
+func (s *unary) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
+	b, err := recv.Recv()
+	if err != nil {
+		return err
+	}
 	if s.ctx.Err() != nil {
 		b.Free()
 		return s.Close()

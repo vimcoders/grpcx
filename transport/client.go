@@ -224,7 +224,6 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	u := clientStream{
-		opts:         opts,
 		ctx:          childCtx,
 		id:           c.streamID,
 		cancel:       cancel,
@@ -232,6 +231,7 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 		c:            make(chan *reply, 1),
 		Options:      c.Options,
 		Sender:       c.SendCloser,
+		opts:         append(opts, &CallOptions{StreamID: c.streamID, EncodingName: encoding.Name}),
 	}
 	c.streams[u.id] = &u
 	c.streamID += 2
@@ -241,19 +241,11 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 // NewStream is not implemented: grpcx carries unary calls only, so every stream
 // request is rejected with codes.Unimplemented. The method exists to satisfy
 // grpc.ClientConnInterface; desc, method and opts are ignored.
-func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, fullMethodName string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
-	opt := &CallOptions{FullMethodName: fullMethodName}
-	s, err := c.createStream(ctx, opt)
-	if err != nil {
-		return nil, err
+func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+	if ok := desc.ServerStreams; ok {
+		return nil, status.Unimplemented.Err()
 	}
-	if err := s.send(&api.Empty{}, opt); err != nil {
-		return nil, err
-	}
-	if err := s.RecvMsg(&api.Empty{}); err != nil {
-		return nil, err
-	}
-	return s, nil
+	return c.createStream(ctx, &CallOptions{FullMethodName: method})
 }
 
 // deleteStream removes the stream from the table so no further frame is
@@ -284,23 +276,21 @@ func (c *client) getStream(sid uint32) AwakeCloser {
 // error the write either completed or closed the connection, so nothing is left
 // pending on a pooled buffer.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
-	codec, err := c.Options.GetCodec(encoding.Name)
+	timeout := c.readTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		timeout = min(cmp.Or(time.Until(dl), timeout), timeout)
+	}
+	childCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	s, err := c.createStream(childCtx, &CallOptions{FullMethodName: method})
 	if err != nil {
 		return err
 	}
-	b, err := codec.Marshal(req)
-	if err != nil {
+	defer func() { _ = s.CloseSend() }()
+	if err := s.SendMsg(req); err != nil {
 		return err
 	}
-	defer b.Free()
-	response, err := c.RoundTrip(ctx, b.ReadOnlyData(), &CallOptions{
-		FullMethodName: method,
-	})
-	if err != nil {
-		return err
-	}
-	defer response.Free()
-	if err := codec.Unmarshal(response, reply); err != nil {
+	if err := s.RecvMsg(reply); err != nil {
 		return err
 	}
 	return nil

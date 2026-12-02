@@ -18,11 +18,14 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 )
 
 type clientStream struct {
@@ -44,8 +47,6 @@ func (s *clientStream) CloseSend() error {
 		if s.deleteStream != nil {
 			s.deleteStream(s.id)
 		}
-		_ = s.send(&api.Empty{}, s.opts...)
-		_ = s.RecvMsg(&api.Empty{})
 	})
 	return nil
 }
@@ -80,20 +81,45 @@ func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	return s.send(v, &CallOptions{StreamID: s.id})
+	return s.send(v, s.opts...)
 }
 
 func (s *clientStream) RecvMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	b := <-s.c
-	defer b.Free()
+	reply, err := s.recv()
+	if err != nil {
+		return err
+	}
+	defer reply.Free()
+	var out api.CallOptions
+	for _, v := range reply.CallOptions {
+		v.apply(&out)
+	}
+	if code := codes.Code(out.Code); code != codes.OK {
+		return status.Error(code, out.Desc)
+	}
 	codec, err := s.GetCodec(encoding.Name)
 	if err != nil {
 		return err
 	}
-	return codec.Unmarshal(b, v)
+	return codec.Unmarshal(reply, v)
+}
+
+func (s *clientStream) recv() (*reply, error) {
+	select {
+	case <-s.ctx.Done():
+		if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+			return nil, status.Unavailable.Err()
+		}
+		return nil, status.Canceled.Err()
+	case response, ok := <-s.c:
+		if !ok {
+			return nil, status.Canceled.Err()
+		}
+		return response, nil
+	}
 }
 
 func (s *clientStream) Context() context.Context {

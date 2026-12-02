@@ -171,7 +171,7 @@ type CallOption interface {
 	apply(*api.CallOptions)
 }
 
-// awake stream
+// AwakeCloser is a Closer that can be woken up.
 type AwakeCloser interface {
 	Awake(context.Context, Recver, ...CallOption) error
 	io.Closer

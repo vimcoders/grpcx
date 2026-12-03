@@ -40,21 +40,18 @@ import (
 type clientStream struct {
 	sender
 	ctx          context.Context
-	id           uint32
 	c            chan *reply
 	cancel       context.CancelFunc
 	deleteStream func(id uint32)
-	opts         []CallOption
-	imetadatas   []string
+	CallOption
+	imetadatas []string
 	sync.Once
 }
 
 func (s *clientStream) Header() (imetadata.MD, error) {
-	opt := api.CallOptions{}
-	for _, o := range s.opts {
-		o.apply(&opt)
-	}
-	return imetadata.Pairs(opt.Metadatas...), nil
+	in := api.CallOptions{}
+	s.apply(&in)
+	return imetadata.Pairs(in.Metadatas...), nil
 }
 
 func (s *clientStream) Trailer() imetadata.MD {
@@ -69,8 +66,10 @@ func (s *clientStream) CloseSend() error {
 	// CloseSend always reports success, so the close error is only cleanup.
 	defer func() { _ = s.Close() }()
 	s.Once.Do(func() {
+		in := api.CallOptions{}
+		s.apply(&in)
 		if s.deleteStream != nil {
-			s.deleteStream(s.id)
+			s.deleteStream(in.StreamID)
 		}
 	})
 	return nil
@@ -117,7 +116,7 @@ func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	return s.send(v, s.opts...)
+	return s.send(v, s.CallOption)
 }
 
 // RecvMsg waits for one response, always frees its payload before returning and

@@ -173,7 +173,7 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 // themselves. The call context is cut at readTimeout, or at the caller's
 // deadline when that is nearer, so a caller deadline further out never widens
 // the call. Options.timeout does not apply here.
-func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*clientStream, error) {
+func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
 	// maxStreams is never zero while the transport is open — WithMaxStreams
@@ -194,16 +194,29 @@ func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*clientStrea
 		timeout = min(cmp.Or(time.Until(dl), timeout), timeout)
 	}
 	childCtx, cancel := context.WithTimeout(ctx, timeout)
+	in := &api.CallOptions{
+		StreamID:     c.unaryID,
+		EncodingName: encoding.Name,
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		in.Timeout = time.Until(dl).Milliseconds()
+	}
+	if medatas, ok := metadata.GetMetadata(ctx); ok {
+		for k, v := range medatas {
+			in.Metadatas = append(in.Metadatas, k, v)
+		}
+	}
+	MergeCallOptions(in, opts...)
 	s := clientStream{
 		cancel:       cancel,
 		ctx:          childCtx,
 		Options:      c.Options,
-		id:           c.streamID,
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
 		Sender:       c.SendCloser,
+		CallOption:   WithCallOptions(in),
 	}
-	c.streams[s.id] = &s
+	c.streams[c.unaryID] = &s
 	c.unaryID += 2
 	return &s, nil
 }
@@ -234,20 +247,26 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 		return nil, status.ResourceExhausted.Err()
 	}
 	childCtx, cancel := context.WithCancel(ctx)
+	in := &api.CallOptions{
+		StreamID:     c.streamID,
+		EncodingName: encoding.Name,
+	}
+	if medatas, ok := metadata.GetMetadata(ctx); ok {
+		for k, v := range medatas {
+			in.Metadatas = append(in.Metadatas, k, v)
+		}
+	}
+	MergeCallOptions(in, opts...)
 	s := clientStream{
 		cancel:       cancel,
 		ctx:          childCtx,
 		Options:      c.Options,
-		id:           c.streamID,
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
 		Sender:       c.SendCloser,
-		opts: append(opts, &CallOptions{
-			StreamID:     c.streamID,
-			EncodingName: encoding.Name,
-		}),
+		CallOption:   WithCallOptions(in),
 	}
-	c.streams[s.id] = &s
+	c.streams[c.streamID] = &s
 	c.streamID += 2
 	return &s, nil
 }
@@ -262,11 +281,6 @@ func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method st
 		return nil, status.Unimplemented.Err()
 	}
 	in := CallOptions{FullMethodName: method}
-	if medatas, ok := metadata.GetMetadata(ctx); ok {
-		for k, v := range medatas {
-			in.Metadatas = append(in.Metadatas, k, v)
-		}
-	}
 	return c.createStream(ctx, &in)
 }
 
@@ -341,7 +355,7 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	if err != nil {
 		return nil, err
 	}
-	s, err := c.createUnary(ctx)
+	s, err := c.createUnary(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -352,18 +366,8 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	// RoundTrip is the path Ping takes, and it passes no CallOption at all, so
 	// the default has to come from here for the peer to resolve the body codec
 	// under the same name.
-	in := api.CallOptions{StreamID: s.id, EncodingName: encoding.Name}
-	for _, o := range opts {
-		o.apply(&in)
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		in.Timeout = time.Until(dl).Milliseconds()
-	}
-	if medatas, ok := metadata.GetMetadata(ctx); ok {
-		for k, v := range medatas {
-			in.Metadatas = append(in.Metadatas, k, v)
-		}
-	}
+	in := api.CallOptions{}
+	s.apply(&in)
 	h, err := codec.Marshal(&in)
 	if err != nil {
 		return nil, err
@@ -377,8 +381,8 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 		return nil, err
 	}
 	var out api.CallOptions
-	for _, v := range reply.CallOptions {
-		v.apply(&out)
+	for _, o := range reply.CallOptions {
+		o.apply(&out)
 	}
 	// A failed call carries no payload the caller wants — the peer answers with
 	// api.Empty — so the buffer goes back to the pool here and the caller only

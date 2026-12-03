@@ -146,15 +146,15 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 		return err
 	}
 	s := c.getStream(opts.StreamID)
-	if s == nil {
-		b, err := recv.Recv()
-		if err != nil {
-			return err
-		}
-		defer b.Free()
-		return nil
+	if s != nil {
+		return s.Awake(ctx, recv, WithCallOptions(opts))
 	}
-	return s.Awake(ctx, recv, WithCallOptions(opts))
+	b, err := recv.Recv()
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	return nil
 }
 
 // createUnary allocates the next unary id, registers the call in the table and

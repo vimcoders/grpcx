@@ -195,12 +195,13 @@ func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*clientStrea
 	}
 	childCtx, cancel := context.WithTimeout(ctx, timeout)
 	s := clientStream{
-		ctx:          childCtx,
-		id:           c.unaryID,
-		Sender:       c.SendCloser,
 		cancel:       cancel,
+		ctx:          childCtx,
+		Options:      c.Options,
+		id:           c.streamID,
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
+		Sender:       c.SendCloser,
 	}
 	c.streams[s.id] = &s
 	c.unaryID += 2
@@ -234,12 +235,12 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	s := clientStream{
-		ctx:          childCtx,
-		id:           c.streamID,
 		cancel:       cancel,
+		ctx:          childCtx,
+		Options:      c.Options,
+		id:           c.streamID,
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
-		Options:      c.Options,
 		Sender:       c.SendCloser,
 		opts: append(opts, &CallOptions{
 			StreamID:     c.streamID,

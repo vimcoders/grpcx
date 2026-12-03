@@ -144,16 +144,16 @@ func TestSendWritesEachSliceAsAFrame(t *testing.T) {
 	defer func() { _ = b.Close() }()
 	ch := newChannel(a)
 
-	go func() {
-		if err := ch.Send([]byte("header"), []byte("body")); err != nil {
-			t.Errorf("Send: %v", err)
-		}
-	}()
+	sent := make(chan error, 1)
+	go func() { sent <- ch.Send([]byte("header"), []byte("body")) }()
 	if got := string(readFrame(t, b)); got != "header" {
 		t.Errorf("first frame = %q, want header", got)
 	}
 	if got := string(readFrame(t, b)); got != "body" {
 		t.Errorf("second frame = %q, want body", got)
+	}
+	if err := <-sent; err != nil {
+		t.Errorf("Send: %v", err)
 	}
 }
 

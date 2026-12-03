@@ -166,7 +166,8 @@ func echoHandler() grpc.MethodHandler {
 
 // startTestServer listens on a loopback port, serves every accepted connection
 // with so, and tears the listener down when the test ends. It returns the
-// address to dial.
+// address to dial. Connection errors are expected on teardown, so the handlers
+// discard them rather than logging through t.
 func startTestServer(t *testing.T, so ServerOptions) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -181,11 +182,7 @@ func startTestServer(t *testing.T, so ServerOptions) string {
 			if err != nil {
 				return
 			}
-			wg.Go(func() {
-				if err := so.Handle(ctx, conn); err != nil {
-					t.Logf("server Handle: %v", err)
-				}
-			})
+			wg.Go(func() { _ = so.Handle(ctx, conn) })
 		}
 	})
 	t.Cleanup(func() {
@@ -217,16 +214,13 @@ func dialTestClient(t *testing.T, addr string, opts ...Option) RoundTripper {
 
 // newInProcClient builds a client over an in-memory pipe and starts both the
 // server and the client receive loop, so a test can drive the transport without
-// binding a port.
+// binding a port. The loops outlive the test body, so they must not log through
+// t: closing the pipe and cancelling ctx end them with an expected error.
 func newInProcClient(t *testing.T, so ServerOptions, opts ...Option) *client {
 	t.Helper()
 	cli, srv := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		if err := so.Handle(ctx, srv); err != nil {
-			t.Logf("server Handle: %v", err)
-		}
-	}()
+	go func() { _ = so.Handle(ctx, srv) }()
 	ch := newChannel(cli, opts...)
 	rt := &client{
 		SendCloser: ch,
@@ -235,11 +229,7 @@ func newInProcClient(t *testing.T, so ServerOptions, opts ...Option) *client {
 		unaryID:    1,
 		streamID:   2,
 	}
-	go func() {
-		if err := rt.Handle(context.WithoutCancel(context.Background()), ch); err != nil {
-			t.Logf("client Handle: %v", err)
-		}
-	}()
+	go func() { _ = rt.Handle(context.WithoutCancel(context.Background()), ch) }()
 	t.Cleanup(func() {
 		_ = rt.Close()
 		cancel()

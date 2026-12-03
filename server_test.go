@@ -3,6 +3,7 @@ package grpcx
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,10 +189,10 @@ func (stubServerCodec) Unmarshal([]byte, any) error { return nil }
 // under its own name, and the interceptor, read timeout and write timeout are
 // accepted by a server that then serves a call through the interceptor.
 func TestServerOptionsApply(t *testing.T) {
-	var intercepted int
+	var intercepted atomic.Int32
 	s := NewServer(
 		UnaryServerInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			intercepted++
+			intercepted.Add(1)
 			return handler(ctx, req)
 		}),
 		WithServerCodec(stubServerCodec{}),
@@ -224,8 +225,8 @@ func TestServerOptionsApply(t *testing.T) {
 	if resp.Message != "opt!" {
 		t.Errorf("reply = %q, want opt!", resp.Message)
 	}
-	if intercepted != 1 {
-		t.Errorf("interceptor ran %d times, want 1", intercepted)
+	if got := intercepted.Load(); got != 1 {
+		t.Errorf("interceptor ran %d times, want 1", got)
 	}
 
 	cancel()

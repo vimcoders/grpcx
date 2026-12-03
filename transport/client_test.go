@@ -68,13 +68,19 @@ func TestInvokeReportsAnUnknownMethod(t *testing.T) {
 }
 
 // TestInvokePassesContextMetadata covers the request header: metadata attached to
-// the context reaches the server handler.
+// the context reaches the server handler. The handler runs on the server's
+// goroutine, so it hands the observation back over a channel instead of writing
+// a captured variable.
 func TestInvokePassesContextMetadata(t *testing.T) {
-	var saw string
-	var sawOK bool
+	type observation struct {
+		value string
+		ok    bool
+	}
+	seen := make(chan observation, 1)
 	so := newServerOptions()
 	so.imp = &testEcho{echo: func(ctx context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
-		saw, sawOK = metadata.GetMetadataValue(ctx, "tenant")
+		value, ok := metadata.GetMetadataValue(ctx, "tenant")
+		seen <- observation{value: value, ok: ok}
 		return &api.EchoResponse{Message: req.Message}, nil
 	}}
 	addr := startTestServer(t, so)
@@ -84,8 +90,9 @@ func TestInvokePassesContextMetadata(t *testing.T) {
 	if err := rt.Invoke(ctx, api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "x"}, &api.EchoResponse{}); err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	if !sawOK || saw != "acme" {
-		t.Errorf("server saw (%q, %v), want acme", saw, sawOK)
+	got := <-seen
+	if !got.ok || got.value != "acme" {
+		t.Errorf("server saw (%q, %v), want acme", got.value, got.ok)
 	}
 }
 

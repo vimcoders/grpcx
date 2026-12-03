@@ -174,10 +174,11 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
 
 type interceptor struct {
 	Codec
+	Options
+	Sender
 	desc     *grpc.ServiceDesc
 	imp      any
 	unaryInt grpc.UnaryServerInterceptor
-	sender
 }
 
 // interceptor reads one request header and dispatches by full method path. A
@@ -210,12 +211,14 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 		if err != nil {
 			return err
 		}
-		return i.send(reply, info)
+		s := sender{Options: i.Options, Sender: i.Sender}
+		return s.send(reply, info)
 	}
 	d := defaultEmptyHandler{}
 	reply, info, err := d.Handle(ctx, recv, opts)
 	if err != nil {
 		return err
 	}
-	return i.send(reply, info)
+	s := sender{Options: i.Options, Sender: i.Sender}
+	return s.send(reply, info)
 }

@@ -39,7 +39,8 @@ import (
 // set while streaming support is incomplete.
 type clientStream struct {
 	CallOption
-	sender
+	Options
+	Sender
 	ctx          context.Context
 	c            chan *reply
 	cancel       context.CancelFunc
@@ -116,7 +117,8 @@ func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	return s.send(v, s.CallOption)
+	sender := sender{Options: s.Options, Sender: s.Sender}
+	return sender.send(v, s.CallOption)
 }
 
 // RecvMsg waits for one response, always frees its payload before returning and

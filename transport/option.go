@@ -248,7 +248,7 @@ type sender struct {
 // Freeing on return is safe because Send has written every frame before it
 // returns: a pooled header or body goes back to the pool only after its bytes
 // are on the connection.
-func (s *sender) send(m any, opts ...CallOption) error {
+func (s sender) send(m any, opts ...CallOption) error {
 	opt := api.CallOptions{}
 	for _, v := range opts {
 		v.apply(&opt)

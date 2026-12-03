@@ -173,7 +173,7 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 // themselves. The call context is cut at readTimeout, or at the caller's
 // deadline when that is nearer, so a caller deadline further out never widens
 // the call. Options.timeout does not apply here.
-func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*unary, error) {
+func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
 	// maxStreams is never zero while the transport is open — WithMaxStreams
@@ -194,7 +194,7 @@ func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*unary, erro
 		timeout = min(cmp.Or(time.Until(dl), timeout), timeout)
 	}
 	childCtx, cancel := context.WithTimeout(ctx, timeout)
-	u := unary{
+	s := clientStream{
 		ctx:          childCtx,
 		id:           c.unaryID,
 		Sender:       c.SendCloser,
@@ -202,9 +202,9 @@ func (c *client) createUnary(ctx context.Context, _ ...CallOption) (*unary, erro
 		deleteStream: c.deleteStream,
 		c:            make(chan *reply, 1),
 	}
-	c.streams[u.id] = &u
+	c.streams[s.id] = &s
 	c.unaryID += 2
-	return &u, nil
+	return &s, nil
 }
 
 // createStream allocates the next even id and registers a clientStream. It
@@ -233,7 +233,7 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 		return nil, status.ResourceExhausted.Err()
 	}
 	childCtx, cancel := context.WithCancel(ctx)
-	u := clientStream{
+	s := clientStream{
 		ctx:          childCtx,
 		id:           c.streamID,
 		cancel:       cancel,
@@ -243,9 +243,9 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 		Sender:       c.SendCloser,
 		opts:         append(opts, &CallOptions{StreamID: c.streamID, EncodingName: encoding.Name}),
 	}
-	c.streams[u.id] = &u
+	c.streams[s.id] = &s
 	c.streamID += 2
-	return &u, nil
+	return &s, nil
 }
 
 // NewStream creates a clientStream unless desc.ServerStreams is true, which is
@@ -257,7 +257,13 @@ func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method st
 	if ok := desc.ServerStreams; ok {
 		return nil, status.Unimplemented.Err()
 	}
-	return c.createStream(ctx, &CallOptions{FullMethodName: method})
+	in := CallOptions{FullMethodName: method}
+	if medatas, ok := metadata.GetMetadata(ctx); ok {
+		for k, v := range medatas {
+			in.Metadatas = append(in.Metadatas, k, v)
+		}
+	}
+	return c.createStream(ctx, &in)
 }
 
 // deleteStream removes the stream from the table so no further frame is

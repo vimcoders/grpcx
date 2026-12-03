@@ -17,6 +17,7 @@
 package transport
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	imetadata "google.golang.org/grpc/metadata"
 )
 
 // clientStream is the client-side state of a non-server-streaming RPC. The
@@ -45,7 +47,20 @@ type clientStream struct {
 	cancel       context.CancelFunc
 	deleteStream func(id uint32)
 	opts         []CallOption
+	imetadatas   []string
 	sync.Once
+}
+
+func (s *clientStream) Header() (imetadata.MD, error) {
+	opt := api.CallOptions{}
+	for _, o := range s.opts {
+		o.apply(&opt)
+	}
+	return imetadata.Pairs(opt.Metadatas...), nil
+}
+
+func (s *clientStream) Trailer() imetadata.MD {
+	return imetadata.Pairs(s.imetadatas...)
 }
 
 // CloseSend removes the stream from the connection table once and then cancels
@@ -121,13 +136,14 @@ func (s *clientStream) RecvMsg(v any) error {
 	}
 	defer reply.Free()
 	var out api.CallOptions
-	for _, v := range reply.CallOptions {
-		v.apply(&out)
+	for _, o := range reply.CallOptions {
+		o.apply(&out)
 	}
+	s.imetadatas = out.Metadatas
 	if code := codes.Code(out.Code); code != codes.OK {
 		return status.Error(code, out.Desc)
 	}
-	codec, err := s.GetCodec(encoding.Name)
+	codec, err := s.GetCodec(cmp.Or(out.EncodingName, encoding.Name))
 	if err != nil {
 		return err
 	}

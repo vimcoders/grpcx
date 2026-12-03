@@ -3,8 +3,6 @@ package transport
 import (
 	"cmp"
 	"context"
-	"errors"
-	"sync"
 	"time"
 
 	"github.com/vimcoders/grpcx/encoding"
@@ -14,106 +12,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 )
-
-// unary is the client-side state of one unary RPC: its odd stream id, bounded
-// context, single receive slot and cleanup hooks, plus the Sender used by
-// RoundTrip. The embedded Options remains zero because client resolves all
-// codecs and call options before creating the call.
-//
-// unary implements AwakeCloser, not grpc.ClientStream. NewStream creates a
-// clientStream instead. RoundTrip writes the request through Sender and waits in
-// recv until Awake delivers the response header options and payload.
-type unary struct {
-	Options
-	Sender
-	id           uint32
-	c            chan *reply
-	ctx          context.Context
-	cancel       context.CancelFunc
-	deleteStream func(id uint32)
-	sync.Once
-}
-
-// CloseSend deregisters the unary RPC exactly once, then closes it. No
-// end-of-stream frame is sent: a unary request is already complete when its one
-// payload goes out. The once covers deregistration, so a second CloseSend skips
-// the delete while Close stays repeatable.
-func (s *unary) CloseSend() error {
-	// CloseSend always reports success, so the close error is only cleanup.
-	defer func() { _ = s.Close() }()
-	s.Once.Do(func() {
-		if s.deleteStream != nil {
-			s.deleteStream(s.id)
-		}
-		// TODO: send an end-of-stream frame once streaming lands and the header
-		// grows a flag for it.
-	})
-	return nil
-}
-
-// Close cancels the stream context, waking any pending recv through its
-// context branch. The cancel is idempotent, so a repeated Close is harmless.
-// The receive slot is never closed and never read again: Handle checks the
-// stream context before it parks a reply, so a torn-down call hands the payload
-// back to the pool instead of leaving it in a slot no one will read.
-func (s *unary) Close() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
-	return nil
-}
-
-// Awake reads one response payload from recv and hands it to the caller waiting
-// in recv through the single receive slot, tagged with the decoded header
-// options. A successful handoff transfers buffer ownership to RoundTrip.
-//
-// ctx is accepted for dispatch symmetry and not used; s.ctx controls stream
-// lifetime. If that context has ended or the slot is occupied, Awake frees the
-// new payload, cancels the call and returns nil.
-func (s *unary) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
-	b, err := recv.Recv()
-	if err != nil {
-		return err
-	}
-	if s.ctx.Err() != nil {
-		b.Free()
-		return s.Close()
-	}
-	reply := &reply{CallOptions: opts, Buffer: b}
-	select {
-	case s.c <- reply:
-		return nil
-	default:
-		b.Free()
-		return s.Close()
-	}
-}
-
-// recv waits for the reply slot or for the call to end.
-//
-// The code depends on why the context ended, not on the outcome: a canceled
-// context reports Canceled, an expired deadline reports Unavailable. Two
-// deadlines land on the deadline branch and are not told apart here — the
-// caller's own and the transport's read timeout — because the stream context
-// cannot say which one fired. Close cancels every live stream while it walks
-// the table, which lands here as Canceled too.
-//
-// The slot is never closed today, so the !ok branch is a guard only: a recv
-// parked here is woken by the context, never by the slot.
-func (s *unary) recv() (*reply, error) {
-	select {
-	case <-s.ctx.Done():
-		if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
-			return nil, status.Unavailable.Err()
-		}
-		return nil, status.Canceled.Err()
-	case response, ok := <-s.c:
-		if !ok {
-			return nil, status.Canceled.Err()
-		}
-		return response, nil
-	}
-}
 
 // defaultUnaryHandler is the server-side view of one unary request: the codec
 // registry and the timeout ceiling it inherits by embedding Options, the service

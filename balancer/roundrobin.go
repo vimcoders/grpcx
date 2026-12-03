@@ -118,9 +118,10 @@ func DialContext(ctx context.Context, endpoint string, opts ...transport.Option)
 	return p, nil
 }
 
-// Dial builds a Picker with no dial deadline, keeping one connection per address
-// resolved from endpoint. Pick decides which of those connections carries a call;
-// the endpoint's own redundancy is the K8s Service in front of it.
+// Dial builds a Picker with no caller deadline, keeping one connection per
+// address resolved from endpoint. Each transport dial still runs under the
+// transport's default timeout. Pick decides which of those connections carries a
+// call; the endpoint's own redundancy is the K8s Service in front of it.
 func Dial(endpoint string, opts ...transport.Option) (Picker, error) {
 	return DialContext(context.Background(), endpoint, opts...)
 }

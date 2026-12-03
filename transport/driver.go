@@ -32,8 +32,9 @@ const (
 	// defaultTimeout is the default per-request timeout stored in Options, the
 	// value defaultWriteTimeout derives from, and the starting point of a ping's
 	// budget. Unary calls do not run under it: they are cut at
-	// defaultReadTimeout, and the server clamps a handler to WithServerTimeout.
-	// createStream adds no timeout of its own. Ping caps it at defaultKeepalive.
+	// defaultReadTimeout, and the server caps a unary handler at defaultTimeout
+	// after the header/WithServerTimeout fallback. createStream adds no timeout
+	// of its own. Ping caps its budget at defaultKeepalive.
 	defaultTimeout = time.Second
 	// defaultReadTimeout bounds how long the reader waits for the next frame
 	// before treating the connection as dead. It must stay well above the

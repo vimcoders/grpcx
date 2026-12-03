@@ -29,14 +29,14 @@ import (
 	imetadata "google.golang.org/grpc/metadata"
 )
 
-// clientStream is the client-side state of a non-server-streaming RPC. The
-// embedded sender carries the connection and codec registry copied from client;
-// opts retain the method plus the allocated stream id and protobuf subtype.
+// clientStream is the client-side state of a non-server-streaming RPC. Sender
+// carries the connection, and its embedded Options the codec registry, both
+// copied from client. CallOption retains the method plus the allocated stream id
+// and subtype, and imetadatas holds the last reply's metadata for Trailer.
 //
-// Context, SendMsg, RecvMsg and CloseSend are implemented directly. Header and
-// Trailer are only promoted from the nil embedded grpc.ClientStream, so calling
-// either currently panics; the embedding exists to satisfy the interface method
-// set while streaming support is incomplete.
+// Context, SendMsg, RecvMsg, CloseSend, Header and Trailer are implemented
+// directly. Header reports the request metadata the stream carries; Trailer
+// reports the last reply's metadata. Neither waits on the peer.
 type clientStream struct {
 	CallOption
 	Options
@@ -49,12 +49,17 @@ type clientStream struct {
 	sync.Once
 }
 
+// Header returns the request metadata as gRPC metadata pairs. grpcx carries no
+// separate response header, so this is the call metadata encoded in the stream's
+// CallOption, not anything the peer sent back.
 func (s *clientStream) Header() (imetadata.MD, error) {
 	in := api.CallOptions{}
 	s.apply(&in)
 	return imetadata.Pairs(in.Metadatas...), nil
 }
 
+// Trailer returns the metadata of the last reply RecvMsg decoded, as gRPC
+// metadata pairs.
 func (s *clientStream) Trailer() imetadata.MD {
 	return imetadata.Pairs(s.imetadatas...)
 }
@@ -110,9 +115,10 @@ func (s *clientStream) Close() error {
 }
 
 // SendMsg encodes v through the embedded sender and writes one header/payload
-// pair. createStream appends the allocated id and encoding.Name after the
-// caller's method option, so outgoing headers retain that id and use protobuf.
-// An already-ended stream returns its context error without writing.
+// pair. The header was built by createStream with the allocated id and
+// encoding.Name already set; caller options were merged around those, so they
+// cannot replace either. An already-ended stream returns its context error
+// without writing.
 func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
@@ -121,10 +127,12 @@ func (s *clientStream) SendMsg(v any) error {
 	return sender.send(v, s.CallOption)
 }
 
-// RecvMsg waits for one response, always frees its payload before returning and
-// applies the response status before decoding. A non-OK code becomes a status
-// error with the peer's description. An OK payload is decoded into v through
-// the codec registered under encoding.Name.
+// RecvMsg returns the stream context's error at once if the stream has already
+// ended. Otherwise it waits for one response, applies the reply status, then
+// decodes into v and frees the payload. A non-OK code becomes a status error with
+// the peer's description. An OK payload is decoded through the codec named by the
+// reply, or encoding.Name when that name is empty; a name this side does not
+// register is Unimplemented. The reply metadata is kept for Trailer.
 func (s *clientStream) RecvMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()

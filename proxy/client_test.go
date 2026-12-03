@@ -2,9 +2,12 @@ package proxy
 
 import (
 	"context"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/vimcoders/grpcx"
+	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 
 	"google.golang.org/grpc"
@@ -19,6 +22,7 @@ var _ grpcx.ClientConnInterface = (*Client)(nil)
 // configured.
 type fakeConn struct {
 	invoked []string
+	streams []string
 	rtCalls int
 	closes  int
 	err     error
@@ -30,9 +34,14 @@ func (f *fakeConn) Invoke(_ context.Context, method string, _, _ any, _ ...grpc.
 	return f.err
 }
 
-// NewStream implements grpc.ClientConnInterface.
-func (f *fakeConn) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
-	return nil, status.Unimplemented.Err()
+// NewStream records the method and rejects the stream: with a configured error
+// it reports that error, otherwise Unimplemented, since the fake has no stream.
+func (f *fakeConn) NewStream(_ context.Context, _ *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+	f.streams = append(f.streams, method)
+	if f.err == nil {
+		return nil, status.Unimplemented.Err()
+	}
+	return nil, f.err
 }
 
 // RoundTrip implements grpcx.ClientConnInterface.
@@ -225,10 +234,10 @@ func TestZeroValueRouterIsUsable(t *testing.T) {
 	}
 }
 
-// TestNewStreamRejectsEveryStream covers the explicit interface method on both a
-// zero-value router and one with routes: neither may fall through to the nil
-// embedded connection, and a routed stream is still outside grpcx's unary model.
-func TestNewStreamRejectsEveryStream(t *testing.T) {
+// TestNewStreamRejectsUnknownMethods covers the lookup miss on both a
+// zero-value router and one with routes: the method is not declared by any
+// route, so nothing is contacted and Unimplemented comes back.
+func TestNewStreamRejectsUnknownMethods(t *testing.T) {
 	routed, _, _ := twoRoutes()
 	for _, c := range []*Client{{}, routed} {
 		stream, err := c.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch"}, "/api.EchoService/Watch")
@@ -238,6 +247,42 @@ func TestNewStreamRejectsEveryStream(t *testing.T) {
 		if got := status.Code(err); got != codes.Unimplemented {
 			t.Errorf("NewStream code = %v, want Unimplemented (err = %v)", got, err)
 		}
+	}
+}
+
+// TestNewStreamForwardsToTheOwningRoute covers the lookup hit: the route that
+// declares the method receives the stream under the canonical name, and its
+// error is the router's error.
+func TestNewStreamForwardsToTheOwningRoute(t *testing.T) {
+	boom := status.Unavailable.Err()
+	a := &fakeConn{err: boom}
+	c := &Client{desc: []ServiceDesc{
+		{ServiceDesc: service("api.EchoService", "Watch"), ClientConnInterface: a},
+	}}
+	stream, err := c.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch"}, "/api.EchoService/Watch")
+	if stream != nil {
+		t.Error("NewStream returned a stream from a rejecting route")
+	}
+	if got := status.Code(err); got != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable (err = %v)", got, err)
+	}
+	if len(a.streams) != 1 || a.streams[0] != "/api.EchoService/Watch" {
+		t.Errorf("route saw streams %v, want the method once", a.streams)
+	}
+}
+
+// TestNewStreamRequiresTheCanonicalForm covers the asymmetry with RoundTrip:
+// the bare method name the framed path accepts never matches a stream.
+func TestNewStreamRequiresTheCanonicalForm(t *testing.T) {
+	a := &fakeConn{}
+	c := &Client{desc: []ServiceDesc{
+		{ServiceDesc: service("api.EchoService", "Watch"), ClientConnInterface: a},
+	}}
+	if _, err := c.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch"}, "Watch"); status.Code(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented", status.Code(err))
+	}
+	if len(a.streams) != 0 {
+		t.Errorf("bare name reached a route: %v", a.streams)
 	}
 }
 
@@ -252,5 +297,84 @@ func TestRegisterServiceReportsAnUnresolvableEndpoint(t *testing.T) {
 	}
 	if len(c.desc) != 0 {
 		t.Errorf("routes = %d, want none after a failed resolve", len(c.desc))
+	}
+}
+
+// proxyEcho is the service the integration test serves.
+type proxyEcho struct {
+	api.UnimplementedEchoServiceServer
+}
+
+// Echo implements api.EchoServiceServer.
+func (proxyEcho) Echo(_ context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
+	return &api.EchoResponse{Message: req.Message + "!"}, nil
+}
+
+// freeAddr returns an address nothing listens on, for the server to bind.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// waitForPort blocks until addr accepts a TCP connection.
+func waitForPort(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("port %s never accepted a connection", addr)
+}
+
+// TestRegisterServiceAddsAWorkingRoute covers the success path against a real
+// listener: the route is recorded, and a call through the router reaches the
+// service on the other end.
+func TestRegisterServiceAddsAWorkingRoute(t *testing.T) {
+	s := grpcx.NewServer()
+	s.RegisterService(&api.EchoService_ServiceDesc, proxyEcho{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := freeAddr(t)
+	errs := make(chan error, 1)
+	go func() { errs <- s.ListenAndServe(ctx, addr) }()
+	waitForPort(t, addr)
+
+	var c Client
+	if err := c.RegisterService(addr, api.EchoService_ServiceDesc); err != nil {
+		t.Fatalf("RegisterService: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if len(c.desc) != 1 {
+		t.Fatalf("routes = %d, want 1", len(c.desc))
+	}
+
+	var resp api.EchoResponse
+	if err := c.Invoke(ctx, api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "proxy"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if resp.Message != "proxy!" {
+		t.Errorf("reply = %q, want proxy!", resp.Message)
+	}
+
+	cancel()
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Errorf("ListenAndServe = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServe did not return after cancel")
 	}
 }

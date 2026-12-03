@@ -10,10 +10,12 @@ import (
 	"google.golang.org/grpc"
 )
 
+// StdHandler implements api.EchoServiceServer by echoing the request message.
 type StdHandler struct {
 	api.UnimplementedEchoServiceServer
 }
 
+// Echo returns the request message unchanged.
 func (h *StdHandler) Echo(ctx context.Context, req *api.EchoRequest) (*api.EchoResponse, error) {
 	return &api.EchoResponse{Message: req.Message}, nil
 }

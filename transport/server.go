@@ -172,6 +172,9 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
 	}
 }
 
+// interceptor is the per-connection dispatcher. Handle builds one with the
+// connection's sender, the registered service and the transport options, then
+// feeds it every request frame until the connection ends.
 type interceptor struct {
 	Codec
 	Options
@@ -191,7 +194,8 @@ type interceptor struct {
 // registry. Both success and handler failure are returned as response options
 // and sent as a header/Empty-or-reply pair; sender errors propagate to Handle.
 // An unknown body subtype therefore produces codes.InvalidArgument on the wire,
-// not a connection-level dispatch error.
+// while a body that fails to decode is a plain handler error and becomes
+// codes.Unknown; neither is a connection-level dispatch error.
 func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	opts, err := decodeCallOptions(recv, i.Codec)
 	if err != nil {

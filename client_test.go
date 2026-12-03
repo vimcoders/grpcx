@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/vimcoders/grpcx/balancer"
 	"github.com/vimcoders/grpcx/generated/api"
@@ -29,6 +30,7 @@ func (b *testBuffer) ReadOnlyData() []byte { return b.data }
 type fakeRoundTripper struct {
 	roundTrip func(context.Context, []byte, ...transport.CallOption) (transport.Buffer, error)
 	invoke    func(context.Context, string, any, any, ...grpc.CallOption) error
+	newStream func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error)
 	ping      func(context.Context) error
 	closed    bool
 }
@@ -49,9 +51,12 @@ func (f *fakeRoundTripper) Invoke(ctx context.Context, method string, req, reply
 	return f.invoke(ctx, method, req, reply, opts...)
 }
 
-// NewStream is not implemented by the fake either.
-func (f *fakeRoundTripper) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
-	return nil, status.Unimplemented.Err()
+// NewStream runs the hook, or reports Unimplemented when none is set.
+func (f *fakeRoundTripper) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	if f.newStream == nil {
+		return nil, status.Unimplemented.Err()
+	}
+	return f.newStream(ctx, desc, method, opts...)
 }
 
 // Ping runs the hook.
@@ -334,5 +339,87 @@ func TestInvokeReportsAPlainFailureAsUnknown(t *testing.T) {
 	}
 	if code := status.Code(err); code != codes.Unknown {
 		t.Errorf("error code = %v, want Unknown", code)
+	}
+}
+
+// TestNewStreamDelegatesToThePickedTransport covers the stream path: ctx, desc,
+// method and options reach the selected transport unchanged.
+func TestNewStreamDelegatesToThePickedTransport(t *testing.T) {
+	called := false
+	var sawMethod string
+	rt := &fakeRoundTripper{
+		newStream: func(_ context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+			called = true
+			sawMethod = method
+			if desc.ServerStreams {
+				t.Error("the transport saw a server-streaming descriptor")
+			}
+			return nil, nil
+		},
+	}
+	c := &client{Picker: &fakePicker{rt: rt}}
+
+	if _, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/m"); err != nil {
+		t.Fatalf("NewStream: %v", err)
+	}
+	if !called {
+		t.Error("NewStream did not reach the picked transport")
+	}
+	if sawMethod != "/m" {
+		t.Errorf("transport saw %q, want /m", sawMethod)
+	}
+}
+
+// TestNewStreamReportsAPickFailure covers the pick before the stream exists.
+func TestNewStreamReportsAPickFailure(t *testing.T) {
+	c := &client{Picker: &fakePicker{err: status.Unavailable.Err()}}
+	if _, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/m"); status.Code(err) != codes.Unavailable {
+		t.Errorf("code = %v, want Unavailable", status.Code(err))
+	}
+}
+
+// TestDialContextReportsAResolveFailure covers the endpoint check: an endpoint
+// with no host fails before a connection is made.
+func TestDialContextReportsAResolveFailure(t *testing.T) {
+	if _, err := DialContext(context.Background(), ""); err == nil {
+		t.Fatal("DialContext succeeded for an endpoint with no host")
+	}
+}
+
+// TestDialServesEcho covers the background-context wrapper against a real
+// listener.
+func TestDialServesEcho(t *testing.T) {
+	s := NewServer()
+	s.RegisterService(&api.EchoService_ServiceDesc, &echoImpl{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := freeAddr(t)
+	errs := make(chan error, 1)
+	go func() { errs <- s.ListenAndServe(ctx, addr) }()
+	waitForPort(t, addr)
+
+	cli, err := Dial(addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	var resp api.EchoResponse
+	if err := cli.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "dial"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if resp.Message != "dial!" {
+		t.Errorf("reply = %q, want dial!", resp.Message)
+	}
+
+	cancel()
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Errorf("ListenAndServe = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServe did not return after cancel")
 	}
 }

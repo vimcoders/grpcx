@@ -109,9 +109,11 @@ func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, 
 	return status.Unimplemented.Err()
 }
 
-// NewStream is not implemented: grpcx carries unary calls only, so every stream
-// request is rejected with codes.Unimplemented. The method exists to satisfy
-// grpc.ClientConnInterface; desc, fullMethodName and opts are ignored.
+// NewStream forwards a stream request to the route whose descriptor declares
+// method, matched in the canonical "/service/method" form. It is not a blanket
+// rejection: the selected connection decides which descriptor shapes it
+// supports (the transport rejects server streams), and a method no route
+// declares is reported as Unimplemented.
 func (c *Client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	for _, v := range c.desc {
 		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {

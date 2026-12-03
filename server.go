@@ -24,9 +24,10 @@ func UnaryServerInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOptio
 }
 
 // WithServerCodec registers the codec in the transport options' codec registry
-// under its own name, unpooled. A request only uses it when its header names
-// that content-subtype; the header itself is always decoded with the entry
-// registered under encoding.Name.
+// under its own name, unpooled. A request body only uses it when its header names
+// that content-subtype, and the reply header may resolve to it when it claims
+// encoding.Name. The request header itself is different: it is always decoded
+// with the built-in protobuf codec, even if a caller entry claims that name.
 func WithServerCodec(codec encoding.Codec) ServerOption {
 	return transport.WithServerCodec(codec)
 }

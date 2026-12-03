@@ -169,10 +169,13 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 // codes.Unavailable after Close has zeroed the limit: zero is the closed
 // marker.
 //
-// Call options are ignored: Invoke and RoundTrip build and marshal the header
-// themselves. The call context is cut at readTimeout, or at the caller's
-// deadline when that is nearer, so a caller deadline further out never widens
-// the call. Options.timeout does not apply here.
+// Call options are merged into the header after the allocated id and
+// encoding.Name are set, so they can name the method, service, timeout, metadata
+// and status fields without moving the call onto another stream or changing its
+// body subtype. Invoke and RoundTrip pass the method that way. The call context
+// is cut at readTimeout, or at the caller's deadline when that is nearer, so a
+// caller deadline further out never widens the call. Options.timeout does not
+// apply here.
 func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
@@ -227,9 +230,10 @@ func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientSt
 //
 // Unlike createUnary, it adds no read timeout: the child context only carries
 // the caller's deadline and cancellation. The client's Options and Sender are
-// copied into the embedded sender. The supplied options are retained, followed
-// by the allocated id and encoding.Name, so SendMsg emits a protobuf header and
-// body on this stream.
+// copied into the embedded sender. The header starts with the allocated id and
+// encoding.Name; the supplied options are merged after them, so they can set the
+// method and status fields but cannot replace either. SendMsg then emits that
+// header and a protobuf body on this stream.
 func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
@@ -274,8 +278,9 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 // NewStream creates a clientStream unless desc.ServerStreams is true, which is
 // rejected with codes.Unimplemented. desc must be non-nil. The full method name
 // is retained for SendMsg headers; grpc.CallOption values are accepted for
-// interface compatibility and ignored. The returned stream's Header and Trailer
-// methods are not implemented yet.
+// interface compatibility and ignored. The returned stream implements Context,
+// SendMsg, RecvMsg, CloseSend, Header and Trailer: Header reports the request
+// metadata and Trailer the last reply's metadata.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
 	if ok := desc.ServerStreams; ok {
 		return nil, status.Unimplemented.Err()
@@ -336,12 +341,13 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // reply payload as a Buffer the caller owns and frees. b goes on the wire as
 // given, which lets a relay forward bytes it cannot interpret.
 //
-// The header is built here: the stream id this transport allocated, then opts,
-// then the caller's context deadline folded into Timeout, then context metadata
-// appended to Metadatas. StreamID is the one field opts cannot replace: the
-// allocated id stays, because a frame aimed at another stream has no entry in
-// this transport's table and the call would fail. A reply whose code is not OK
-// is freed here and comes back as a status error with that code and description.
+// The header is built in createUnary: the stream id and encoding.Name this
+// transport allocated, the caller's context deadline folded into Timeout,
+// context metadata appended to Metadatas, and finally opts merged over those
+// fields. StreamID remains the one field opts cannot replace: the allocated id
+// stays, because a frame aimed at another stream has no entry in this
+// transport's table and the call would fail. A reply whose code is not OK is
+// freed here and comes back as a status error with that code and description.
 //
 // The header is encoded through the codec registered under encoding.Name and
 // freed on return; by then Send has written it, and a failure to write has

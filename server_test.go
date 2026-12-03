@@ -170,3 +170,71 @@ func TestListenAndServeReportsABusyAddress(t *testing.T) {
 		t.Fatal("ListenAndServe on a busy address returned nil")
 	}
 }
+
+// stubServerCodec is a codec the server registry can hold without changing the
+// wire format: nothing in this test calls it.
+type stubServerCodec struct{}
+
+// Name implements encoding.Codec.
+func (stubServerCodec) Name() string { return "stub" }
+
+// Marshal implements encoding.Codec.
+func (stubServerCodec) Marshal(any) ([]byte, error) { return []byte{}, nil }
+
+// Unmarshal implements encoding.Codec.
+func (stubServerCodec) Unmarshal([]byte, any) error { return nil }
+
+// TestServerOptionsApply covers the four wrappers: a codec reaches the registry
+// under its own name, and the interceptor, read timeout and write timeout are
+// accepted by a server that then serves a call through the interceptor.
+func TestServerOptionsApply(t *testing.T) {
+	var intercepted int
+	s := NewServer(
+		UnaryServerInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			intercepted++
+			return handler(ctx, req)
+		}),
+		WithServerCodec(stubServerCodec{}),
+		WithServerReadTimeout(5*time.Second),
+		WithServerWriteTimeout(5*time.Second),
+	)
+	s.RegisterService(&api.EchoService_ServiceDesc, &echoImpl{})
+
+	if _, err := s.Handler.(*transport.ServerOptions).GetCodec("stub"); err != nil {
+		t.Fatalf("GetCodec(stub): %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := freeAddr(t)
+	errs := make(chan error, 1)
+	go func() { errs <- s.ListenAndServe(ctx, addr) }()
+	waitForPort(t, addr)
+
+	cli, err := DialContext(ctx, addr)
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	var resp api.EchoResponse
+	if err := cli.Invoke(ctx, api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "opt"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if resp.Message != "opt!" {
+		t.Errorf("reply = %q, want opt!", resp.Message)
+	}
+	if intercepted != 1 {
+		t.Errorf("interceptor ran %d times, want 1", intercepted)
+	}
+
+	cancel()
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Errorf("ListenAndServe = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServe did not return after cancel")
+	}
+}

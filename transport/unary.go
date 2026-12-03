@@ -43,9 +43,10 @@ type defaultUnaryHandler struct {
 // neither is returned as a Go error.
 //
 // A handler error likewise becomes an Empty reply carrying its status code and
-// message. If the handler context has expired after the handler returns, the
-// result is replaced by codes.DeadlineExceeded. Only payload read failures are
-// returned directly to the dispatcher.
+// message; an error that carries no status, such as a body that failed to
+// decode, maps to codes.Unknown. If the handler context has expired after the
+// handler returns, the result is replaced by codes.DeadlineExceeded. Only payload
+// read failures are returned directly to the dispatcher.
 func (d defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
@@ -92,6 +93,10 @@ func (d defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.
 	return reply, info, nil
 }
 
+// defaultEmptyHandler answers every request whose method the descriptor does not
+// declare. It consumes the payload so the connection stays on a frame boundary
+// and returns an Empty body with Unimplemented, carrying the requested method in
+// Desc and the request stream id back to the caller.
 type defaultEmptyHandler struct {
 }
 

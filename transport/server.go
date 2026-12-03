@@ -141,9 +141,12 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
 	defer stop()
 	interceptor := &interceptor{
-		ServerOptions: so,
-		sender:        sender{Options: so.Options, Sender: ch},
-		Codec:         so.defaultCodec(),
+		Sender:   ch,
+		desc:     so.desc,
+		imp:      so.imp,
+		unaryInt: so.unaryInt,
+		Options:  so.Options,
+		Codec:    so.defaultCodec(),
 	}
 	for {
 		select {
@@ -170,9 +173,11 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
 }
 
 type interceptor struct {
-	ServerOptions
 	Codec
-	sender sender
+	desc     *grpc.ServiceDesc
+	imp      any
+	unaryInt grpc.UnaryServerInterceptor
+	sender
 }
 
 // interceptor reads one request header and dispatches by full method path. A
@@ -205,12 +210,12 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 		if err != nil {
 			return err
 		}
-		return i.sender.send(reply, info)
+		return i.send(reply, info)
 	}
 	d := defaultEmptyHandler{}
 	reply, info, err := d.Handle(ctx, recv, opts)
 	if err != nil {
 		return err
 	}
-	return i.sender.send(reply, info)
+	return i.send(reply, info)
 }

@@ -38,13 +38,13 @@ import (
 // either currently panics; the embedding exists to satisfy the interface method
 // set while streaming support is incomplete.
 type clientStream struct {
+	CallOption
 	sender
 	ctx          context.Context
 	c            chan *reply
 	cancel       context.CancelFunc
 	deleteStream func(id uint32)
-	CallOption
-	imetadatas []string
+	imetadatas   []string
 	sync.Once
 }
 

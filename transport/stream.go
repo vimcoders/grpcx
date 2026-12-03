@@ -25,7 +25,6 @@ import (
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	imetadata "google.golang.org/grpc/metadata"
 )
@@ -40,7 +39,6 @@ import (
 // set while streaming support is incomplete.
 type clientStream struct {
 	sender
-	grpc.ClientStream
 	ctx          context.Context
 	id           uint32
 	c            chan *reply

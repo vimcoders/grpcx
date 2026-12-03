@@ -241,7 +241,10 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 		c:            make(chan *reply, 1),
 		Options:      c.Options,
 		Sender:       c.SendCloser,
-		opts:         append(opts, &CallOptions{StreamID: c.streamID, EncodingName: encoding.Name}),
+		opts: append(opts, &CallOptions{
+			StreamID:     c.streamID,
+			EncodingName: encoding.Name,
+		}),
 	}
 	c.streams[s.id] = &s
 	c.streamID += 2

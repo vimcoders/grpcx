@@ -10,7 +10,7 @@ COPY go.mod .
 COPY go.sum .
 RUN go mod download -x
 COPY . .
-RUN CGO_ENABLED=0 GOARCH=amd64 GOOS=linux go build -a -o runner ./cmd/balance/main.go
+RUN CGO_ENABLED=0 GOARCH=amd64 GOOS=linux go build -a -o runner ./cmd/proxy/main.go
 
 FROM m.daocloud.io/gcr.io/distroless/static:nonroot
 # 设置东八区

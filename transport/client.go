@@ -381,9 +381,7 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 		return nil, err
 	}
 	var out api.CallOptions
-	for _, o := range reply.CallOptions {
-		o.apply(&out)
-	}
+	reply.apply(&out)
 	// A failed call carries no payload the caller wants — the peer answers with
 	// api.Empty — so the buffer goes back to the pool here and the caller only
 	// gets the status error.

@@ -80,7 +80,7 @@ func (s *clientStream) CloseSend() error {
 // If the stream has ended, or its single receive slot is already occupied, Awake
 // frees the new payload, cancels the stream and returns nil. ctx is accepted for
 // dispatch symmetry; stream lifetime is controlled by s.ctx.
-func (s *clientStream) Awake(ctx context.Context, recv Recver, opts ...CallOption) error {
+func (s *clientStream) Awake(ctx context.Context, recv Recver, opt CallOption) error {
 	b, err := recv.Recv()
 	if err != nil {
 		return err
@@ -89,7 +89,7 @@ func (s *clientStream) Awake(ctx context.Context, recv Recver, opts ...CallOptio
 		b.Free()
 		return s.Close()
 	}
-	reply := &reply{CallOptions: opts, Buffer: b}
+	reply := &reply{CallOption: opt, Buffer: b}
 	select {
 	case s.c <- reply:
 		return nil
@@ -133,9 +133,7 @@ func (s *clientStream) RecvMsg(v any) error {
 	}
 	defer reply.Free()
 	var out api.CallOptions
-	for _, o := range reply.CallOptions {
-		o.apply(&out)
-	}
+	reply.apply(&out)
 	s.imetadatas = out.Metadatas
 	if code := codes.Code(out.Code); code != codes.OK {
 		return status.Error(code, out.Desc)

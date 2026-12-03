@@ -162,7 +162,7 @@ type Codec interface {
 // Buffer is embedded so Free and ReadOnlyData reach whoever takes the frame out
 // of the receive slot.
 type reply struct {
-	CallOptions []CallOption
+	CallOption
 	Buffer
 }
 
@@ -177,6 +177,6 @@ type CallOption interface {
 // path. Keeping payload reads inside Awake lets unary and streaming targets
 // apply their own delivery and buffer-ownership rules.
 type AwakeCloser interface {
-	Awake(context.Context, Recver, ...CallOption) error
+	Awake(context.Context, Recver, CallOption) error
 	io.Closer
 }

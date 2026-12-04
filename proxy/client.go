@@ -25,15 +25,16 @@ type CallOption = grpcx.CallOption
 // Buffer is grpcx.Buffer, one frame payload and the right to free it.
 type Buffer = grpcx.Buffer
 
-// ServiceDesc is one route: a service descriptor together with the connection
-// its methods are forwarded to. It embeds grpc.ServiceDesc, so the route
-// carries both the service name and the method list; the embedded connection is
-// what a matched call reaches.
+// ServiceDesc is one route: the method names declared by a gRPC service and the
+// connection those methods are forwarded to. Methods contains bare method names,
+// while FullMethods contains canonical "/service/method" paths.
 type ServiceDesc struct {
-	// The pointer to the service interface. Used to check whether the user
-	// provided implementation satisfies the interface requirements.
-	Methods     []string
+	// Methods contains the bare method names used by RoundTrip's fallback match.
+	Methods []string
+	// FullMethods contains canonical paths used by Invoke, NewStream and the
+	// first RoundTrip matching pass.
 	FullMethods []string
+	// ClientConnInterface is the backend connection for this route.
 	grpcx.ClientConnInterface
 }
 

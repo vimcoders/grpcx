@@ -73,8 +73,8 @@ func (d defaultUnaryHandler) Handle(ctx context.Context, recv Recver, opts *api.
 	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
 	defer cancel()
 	// encodingName already replaces an empty subtype with encoding.Name. A miss
-	// becomes InvalidArgument in the reply options; the payload is still freed by
-	// the deferred call and the connection remains usable.
+	// becomes InvalidArgument in the reply options and the payload is freed. The
+	// dispatcher still cannot send that reply with the same unknown subtype.
 	codec, err := d.GetCodec(encodingName)
 	if err != nil {
 		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()

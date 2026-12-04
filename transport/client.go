@@ -34,13 +34,11 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// client is the RoundTripper implementation: it owns the connection, the call
-// table and the receive loop that demultiplexes responses. Invoke and RoundTrip
-// resolve encoding.Name from the embedded registry, which DialContext appends
-// the built-in entry to last through defaultCodec, so marshalled proto
-// messages come from the frame pool unless a caller entry claims that name.
-// Handle resolves reply headers through the same registry entry, so a caller
-// codec registered under encoding.Name must also handle api.CallOptions.
+// client is the RoundTripper implementation: it owns the connection, the RPC
+// table and the receive loop. DefaultOptions installs the built-in proto codec
+// before caller options append their entries, and GetCodec returns the first
+// match. Invoke, RoundTrip and Handle therefore consistently use the built-in
+// entry under encoding.Name for protobuf bodies and call headers.
 //
 // streams, unaryID and streamID are guarded by the embedded RWMutex. Unary RPCs
 // allocate odd ids and client streams allocate even ids from independent
@@ -70,11 +68,9 @@ func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 // The dial itself runs under defaultTimeout, not WithTimeout: that option
 // only reaches Ping, so a slow dial is bounded by the package default.
 //
-// opts are applied twice: once inside newChannel for the connection, and once
-// here into a fresh Options so the client has its own registry. The built-in
-// entry is appended through defaultCodec after every option has run, so it sits
-// last in the registry: a caller entry registered under encoding.Name comes
-// first and wins the lookup.
+// opts are applied twice: once inside newChannel for the connection and once to
+// the client's own Options. DefaultOptions has already installed the built-in
+// proto codec, so appended caller entries cannot replace that first match.
 //
 // The receive loop runs under context.WithoutCancel(ctx): the dialing context
 // stops governing the connection once DialContext returns, and Close is what
@@ -115,9 +111,9 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 	// The receive loop owns the connection; a close error here has nobody left
 	// to report to, and the loop's own error is what it returns.
 	//
-	// Resolve the reply-header codec once from the registry. A caller entry
-	// under encoding.Name overrides the built-in protobuf codec and must be able
-	// to decode api.CallOptions as well as the bodies it handles elsewhere.
+	// Resolve the reply-header codec once. DefaultOptions placed the built-in
+	// protobuf entry first under encoding.Name, so appended caller codecs do not
+	// change the header format.
 	codec, err := c.GetCodec(encoding.Name)
 	if err != nil {
 		return err
@@ -168,10 +164,9 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 // marker.
 //
 // Call options are merged into the header after the allocated id and
-// encoding.Name are set, so they can name the method, service, timeout, metadata
-// and status fields without moving the call onto another stream or changing its
-// body subtype. Invoke and RoundTrip pass the method that way. The call context
-// is cut at readTimeout, or at the caller's deadline when that is nearer, so a
+// encoding.Name are set. They can name the method, service, timeout, metadata,
+// status and body subtype, but cannot move the call onto another stream. Invoke
+// and RoundTrip pass the method that way. The call context is cut at readTimeout,
 // caller deadline further out never widens the call. Options.timeout does not
 // apply here.
 func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientStream, error) {
@@ -229,9 +224,9 @@ func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientSt
 // Unlike createUnary, it adds no read timeout: the child context only carries
 // the caller's deadline and cancellation. The client's Options and Sender are
 // copied into the embedded sender. The header starts with the allocated id and
-// encoding.Name; the supplied options are merged after them, so they can set the
-// method and status fields but cannot replace either. SendMsg then emits that
-// header and a protobuf body on this stream.
+// encoding.Name; supplied options can set the method, status and body subtype,
+// but cannot replace the id. SendMsg then emits that header and a body encoded
+// with the selected subtype.
 func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
@@ -423,9 +418,9 @@ func (c *client) Ping(ctx context.Context) error {
 // peer ran the handler, so it does not report a result.
 //
 // The limit is then zeroed as the closed marker: WithMaxStreams never stores
-// zero, so zero can only mean closed, and createUnary refuses every later call
-// with codes.Unavailable. The close error is dropped: the connection is already
-// being thrown away.
+// zero, so createUnary and createStream reject every later allocation with
+// codes.Unavailable. The close error is dropped because the connection is
+// already being discarded.
 func (c *client) Close() error {
 	c.Once.Do(func() {
 		defer c.SendCloser.Close()

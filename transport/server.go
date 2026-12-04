@@ -18,16 +18,15 @@ import (
 // ServerOption configures a ServerOptions.
 type ServerOption func(c *ServerOptions)
 
-// ServerOptions holds the registered service descriptors and implementations,
-// unary interceptor, reserved stream interceptor and transport Options. Services
-// are dispatched in registration order. The codec registry contains
-// WithServerCodec entries followed by the built-in pooled protobuf codec;
-// first-match lookup lets a caller codec claim encoding.Name.
+// ServerOptions holds registered services, unary and reserved stream
+// interceptors, and transport Options. Services are dispatched in registration
+// order. DefaultOptions installs the built-in proto codec first and custom
+// codecs append after it; first-match lookup therefore keeps encoding.Name on
+// the built-in entry while making other content-subtypes available.
 //
-// ServerOptions implements Handler. Dispatch currently walks desc.Methods only,
-// so stream methods still receive codes.Unimplemented and streamInt is not
-// invoked. Request headers are always decoded by a fresh built-in defaultCodec;
-// the registry selects body codecs and sender's reply-header codec.
+// Dispatch currently handles unary Methods only. streamInt is reserved and never
+// invoked. Request headers always use defaultCodec; body and reply-header codecs
+// are resolved through Options.
 type ServerOptions struct {
 	Options
 	desc      []ServiceDesc
@@ -35,12 +34,11 @@ type ServerOptions struct {
 	streamInt grpc.StreamServerInterceptor
 }
 
-// DefaultServerOptions returns an independent ServerOptions with default
-// transport settings, pass-through unary and stream interceptors, no registered
-// application services and the built-in codec appended last. The stream
-// interceptor is reserved: current dispatch never calls it. A caller codec
-// registered under encoding.Name precedes the built-in entry for body and
-// reply-header lookup, but not for request-header decoding.
+// DefaultServerOptions returns independent default transport options,
+// pass-through unary and stream interceptors and the built-in health service.
+// Application services are added by RegisterService. The stream interceptor is
+// reserved and current dispatch never calls it. The built-in proto codec comes
+// from DefaultOptions before caller codecs are appended.
 func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	st := ServerOptions{
 		Options: DefaultOptions(),
@@ -75,12 +73,11 @@ func RegisterService(sd *grpc.ServiceDesc, ss any) ServerOption {
 	}
 }
 
-// WithServerCodec appends c to the server's unpooled body/reply codec registry.
-// A request body uses the header's content-subtype, with an empty subtype
-// normalized to encoding.Name; the reply body uses that same normalized name.
-// If c claims encoding.Name, first-match lookup also selects it for reply
-// headers. Request headers are the exception: Handle always decodes them with
-// the built-in defaultCodec, regardless of this registry.
+// WithServerCodec appends an unpooled body codec. Empty request subtypes
+// normalize to encoding.Name and replies reuse the normalized name. The built-in
+// proto entry is already first in DefaultOptions, so a custom codec named proto
+// stays shadowed for both bodies and reply headers. Request headers always use
+// the built-in defaultCodec independently of this registry.
 func WithServerCodec(c encoding.Codec) ServerOption {
 	return func(so *ServerOptions) {
 		WithCodec(c)(&so.Options)
@@ -117,13 +114,10 @@ func WithServerTimeout(d time.Duration) ServerOption {
 	}
 }
 
-// Handle serves the connection until it breaks: it wraps the connection in a
-// channel and dispatches one call at a time through interceptor. Every configured
-// service is available, and Handle appends the built-in health service to the
-// per-connection dispatch table. The channel is built from readTimeout and
-// writeTimeout only; the codec registry stays with the options, and interceptor
-// resolves each call's body codec from the request header before handing it to
-// the handler.
+// Handle serves one connection through the framing channel and per-connection
+// interceptor. Its dispatch table contains the services already accumulated in
+// so.desc, including the health service installed by DefaultServerOptions. The
+// channel uses readTimeout and writeTimeout; body codecs come from Options.
 //
 // One call at a time is by design: the wire is a single length-prefixed frame
 // stream per connection, so reads cannot run in parallel without risking a
@@ -227,9 +221,10 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	return s.send(reply, info)
 }
 
-// ServiceDesc associates the dispatchable parts of a gRPC service descriptor
-// with the implementation passed to its method handlers.
+// ServiceDesc stores full method paths, their handlers and the implementation
+// passed to each handler.
 type ServiceDesc struct {
+	// Methods contains unary methods whose MethodName is "/service/method".
 	Methods []grpc.MethodDesc
 	// imp is the service implementation supplied to each method handler.
 	imp any

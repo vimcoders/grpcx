@@ -116,9 +116,9 @@ func (s *clientStream) Close() error {
 
 // SendMsg encodes v through the embedded sender and writes one header/payload
 // pair. The header was built by createStream with the allocated id and
-// encoding.Name already set; caller options were merged around those, so they
-// cannot replace either. An already-ended stream returns its context error
-// without writing.
+// encoding.Name already set. Caller options may select another registered body
+// subtype but cannot replace the id. An already-ended stream returns its context
+// error without writing.
 func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
@@ -173,7 +173,8 @@ func (s *clientStream) recv() (*reply, error) {
 	}
 }
 
-// Context returns the stream-specific context derived by createStream.
+// Context returns the stream-specific context derived by createUnary or
+// createStream.
 func (s *clientStream) Context() context.Context {
 	return s.ctx
 }

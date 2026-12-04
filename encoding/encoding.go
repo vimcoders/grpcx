@@ -75,9 +75,9 @@ func Marshal(msg any) ([]byte, error) {
 }
 
 // Unmarshal decodes p into msg with the built-in codec. It is a standalone
-// helper for callers that explicitly want protobuf decoding. Transport request
-// headers instead go through the transport.Codec passed to decodeCallOptions,
-// which is resolved from the transport registry under Name.
+// helper for callers that explicitly want protobuf decoding. Transport client
+// headers instead use the registry codec passed to decodeCallOptions; server
+// request headers always use transport's built-in defaultCodec.
 func Unmarshal(p []byte, msg any) error {
 	codec := GetCodec(Name)
 	return codec.Unmarshal(p, msg)

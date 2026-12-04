@@ -47,13 +47,11 @@ func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	}
 }
 
-// decodeCallOptions reads the request header frame off recv and returns the
-// header the wire actually carried. The caller supplies the header codec: both
-// client and server resolve it from their registries under encoding.Name, so it
-// is the built-in protobuf codec only when no caller entry claims that name. The
-// subtype named by the decoded header applies to the body, not to this lookup.
-// Callers use the result for dispatch and hand it to WithCallOptions when the
-// handler should see the same metadata and deadline.
+// decodeCallOptions reads and frees one header frame. The caller supplies the
+// header codec: client.Handle resolves encoding.Name from its registry, while
+// ServerOptions.Handle always supplies the built-in defaultCodec. The decoded
+// EncodingName applies to the body, not to this header lookup. Dispatch wraps
+// the result with WithCallOptions to retain metadata, deadline and status.
 func decodeCallOptions(recv Recver, codec Codec) (*api.CallOptions, error) {
 	p, err := recv.Recv()
 	if err != nil {
@@ -134,27 +132,20 @@ func WithWriteTimeout(d time.Duration) Option {
 // check, and a nil c panics the moment a value reaches it through the nil
 // interface.
 //
-// A registered entry is always unpooled: RegisterCodec wraps it in an
-// emptyCodec, so every value it encodes, proto.Message included, is handed to c
-// and the bytes never come from the frame pool. The built-in entry is the
-// separate one DialContext and DefaultServerOptions append through
-// defaultCodec under encoding.Name, and it is always the pooled defaultCodec.
-// Registering under encoding.Name does not add to it: GetCodec returns the
-// first match, and every option runs before the built-in entry is appended, so
-// a caller's entry under that name is the one a call resolves — and one that
-// cannot handle proto.Message fails every call that asks for the built-in
-// format.
+// A registered entry is always unpooled: RegisterCodec wraps it in emptyCodec.
+// DefaultOptions installs the pooled built-in proto codec before options run.
+// GetCodec returns the first match, so later entries with another name extend
+// the registry, while another entry named encoding.Name remains shadowed by the
+// built-in codec rather than replacing it.
 func WithCodec(c encoding.Codec) Option {
 	return func(t *Options) {
 		t.RegisterCodec(c)
 	}
 }
 
-// Options holds the transport configuration shared by the client and the
-// server sides. registeredCodecs is the registry a call resolves its codec
-// from: WithCodec appends the entries a caller asks for, and DialContext and
-// DefaultServerOptions append the built-in one through defaultCodec.
-// GetCodec looks an entry up by content-subtype.
+// Options holds transport configuration and an ordered codec registry.
+// DefaultOptions installs the built-in proto codec first; RegisterCodec appends
+// custom entries, and GetCodec returns the first exact content-subtype match.
 type Options struct {
 	maxStreams       uint32
 	timeout          time.Duration

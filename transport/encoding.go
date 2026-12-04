@@ -21,13 +21,10 @@ func (e emptyBuffer) ReadOnlyData() []byte {
 	return e
 }
 
-// defaultCodec is the built-in Codec, the one DialContext and
-// DefaultServerOptions append under encoding.Name. It handles proto.Message
-// only: the message is marshalled into a pool buffer and decoded with
-// proto.Unmarshal, so Free is meaningful on every buffer it hands out. Any
-// other value is refused with Unimplemented in both directions rather than
-// encoded: a transport that wants another wire format registers a codec for it,
-// and that entry is wrapped in emptyCodec.
+// defaultCodec is the built-in Codec installed by DefaultOptions under
+// encoding.Name. It handles proto.Message only: messages are marshalled into a
+// pool buffer and decoded with proto.Unmarshal. Other values are refused with
+// Unimplemented; custom encodings are registered separately and unpooled.
 type defaultCodec struct {
 }
 

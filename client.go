@@ -47,16 +47,12 @@ type ClientConnInterface interface {
 // Option configures a client before it dials.
 type Option func(c *client)
 
-// WithCodec forwards transport.WithCodec, which appends the codec to the
-// transport registry under its own Name(), wrapped so it never hands out bytes
-// from the frame pool. A client only resolves encoding.Name: Invoke uses that
-// entry for message bodies, RoundTrip uses it for request headers, and the
-// receive loop uses it for reply headers. Entries under other names are not used
-// on the client side; the server consults them for request bodies whose headers
-// name those subtypes. Registering a codec as "proto" therefore replaces the
-// built-in entry for headers as well as bodies, so the peer must resolve a
-// compatible codec under encoding.Name too. A nil codec is stored as given, so
-// a value that reaches it panics on the call through the nil interface.
+// WithCodec forwards transport.WithCodec, which appends an unpooled codec to
+// each dialed transport's registry. DefaultOptions installs the built-in proto
+// codec before these options run, and GetCodec uses first-match lookup, so a
+// custom codec cannot replace the proto entry used by Invoke and call headers.
+// Custom subtypes are primarily useful for server request bodies that name them.
+// A nil codec is stored as given and panics if a lookup reaches it.
 func WithCodec(codec encoding.Codec) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithCodec(codec))
@@ -71,10 +67,11 @@ func WithUnaryClientInterceptor(i UnaryClientInterceptor) Option {
 	}
 }
 
-// WithTimeout stores the per-call timeout on the transport options. Only Ping
-// reads it, capping it at the keepalive period; a call is bounded by the
-// caller's context deadline and, additionally, by the transport's read
-// timeout. Zero leaves the default in place.
+// WithTimeout stores the transport timeout used by Ping, capped at the
+// keepalive period. Unary RPCs are additionally bounded by readTimeout or the
+// caller's earlier deadline; createStream adds no read timeout of its own. On
+// the server this value is the fallback request-handler timeout. Zero restores
+// the default.
 func WithTimeout(d time.Duration) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithTimeout(d))

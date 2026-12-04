@@ -52,9 +52,9 @@ const (
 	defaultKeepalive = 3 * defaultTimeout
 )
 
-// RoundTripper is the client-side transport: it dispatches unary RPCs, creates
-// supported client streams and keeps the connection alive. Implementations are
-// safe for concurrent use by multiple goroutines.
+// RoundTripper is the client-side transport: it dispatches unary RPCs and
+// creates supported client streams. Health checks use Invoke through the
+// generated HealthService client. Implementations are safe for concurrent use.
 type RoundTripper interface {
 	// RoundTrip sends p as one payload frame on a fresh stream and returns the
 	// reply payload as a Buffer the caller owns and frees. The bytes go on the
@@ -153,12 +153,9 @@ type Codec interface {
 	Unmarshal(Buffer, any) error
 }
 
-// reply is one response frame as it comes off the wire: the call options that
-// carry the status and the payload buffer, kept together because the caller
-// needs both at the same point. CallOptions holds the options the dispatcher
-// passed in, which RoundTrip folds into the reply header to read the code out.
-// Buffer is embedded so Free and ReadOnlyData reach whoever takes the frame out
-// of the receive slot.
+// reply couples one response payload with its decoded CallOption. The option
+// carries status, subtype and metadata; Buffer is embedded so ownership and
+// read-only access travel together through the receive slot.
 type reply struct {
 	CallOption
 	Buffer

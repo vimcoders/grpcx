@@ -31,4 +31,5 @@ docker compose up -d --build --wait grpc grpcx
 docker compose run bench-1k 
 docker compose run bench-5k 
 docker compose run bench-1024k 
+docker compose -f redis-cluster.yaml -f nats-cluster.yaml -f mongo-cluster.yaml -f mysql-cluster.yaml up -d
 pause

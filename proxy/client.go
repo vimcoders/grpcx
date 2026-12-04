@@ -30,10 +30,10 @@ type Buffer = grpcx.Buffer
 // carries both the service name and the method list; the embedded connection is
 // what a matched call reaches.
 type ServiceDesc struct {
-	ServiceName string
 	// The pointer to the service interface. Used to check whether the user
 	// provided implementation satisfies the interface requirements.
-	Methods []grpc.MethodDesc
+	Methods     []string
+	FullMethods []string
 	grpcx.ClientConnInterface
 }
 
@@ -60,10 +60,12 @@ func (c *Client) RegisterService(endpoint string, sd *grpc.ServiceDesc, opts ...
 		return err
 	}
 	desc := ServiceDesc{
-		ServiceName:         sd.ServiceName,
 		ClientConnInterface: cc,
 	}
-	desc.Methods = append(desc.Methods, sd.Methods...)
+	for _, v := range sd.Methods {
+		desc.Methods = append(desc.Methods, v.MethodName)
+		desc.FullMethods = append(desc.FullMethods, path.Join("/", sd.ServiceName, v.MethodName))
+	}
 	c.desc = append(c.desc, desc)
 	return nil
 }
@@ -79,17 +81,13 @@ func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	var opt api.CallOptions
 	grpcx.MergeCallOptions(&opt, opts...)
 	for _, v := range c.desc {
-		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
-			return path.Join("/", v.ServiceName, e.MethodName) == opt.FullMethodName
-		}); !ok {
+		if ok := slices.Contains(v.FullMethods, opt.FullMethodName); !ok {
 			continue
 		}
 		return v.RoundTrip(ctx, b, opts...)
 	}
 	for _, v := range c.desc {
-		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
-			return e.MethodName == opt.FullMethodName
-		}); !ok {
+		if ok := slices.Contains(v.Methods, opt.FullMethodName); !ok {
 			continue
 		}
 		return v.RoundTrip(ctx, b, opts...)
@@ -104,9 +102,7 @@ func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 // same way RoundTrip reports a framed miss.
 func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, opts ...grpc.CallOption) error {
 	for _, v := range c.desc {
-		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
-			return path.Join("/", v.ServiceName, e.MethodName) == method
-		}); !ok {
+		if ok := slices.Contains(v.FullMethods, method); !ok {
 			continue
 		}
 		return v.Invoke(ctx, method, req, reply, opts...)
@@ -121,9 +117,7 @@ func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, 
 // declares is reported as Unimplemented.
 func (c *Client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	for _, v := range c.desc {
-		if ok := slices.ContainsFunc(v.Methods, func(e grpc.MethodDesc) bool {
-			return path.Join("/", v.ServiceName, e.MethodName) == method
-		}); !ok {
+		if ok := slices.Contains(v.FullMethods, method); !ok {
 			continue
 		}
 		return v.NewStream(ctx, desc, method, opts...)

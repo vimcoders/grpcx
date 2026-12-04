@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -170,7 +171,8 @@ func (rr *RoundRobin) Ping(ctx context.Context) error {
 	// fails, and a surplus one that no longer fits, are both only dropped here:
 	// their own receive loop closes the connection when the read deadline fires.
 	for _, rt := range rr.clone() {
-		if err := rt.Ping(ctx); err != nil {
+		pingClient := api.NewHealthServiceClient(rt)
+		if _, err := pingClient.Ping(ctx, &api.PingRequest{}); err != nil {
 			continue
 		}
 		if len(rts) >= len(ips) || len(rts) >= limit {

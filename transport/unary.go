@@ -116,3 +116,13 @@ func (d defaultEmptyHandler) Handle(ctx context.Context, recv Recver, opts *api.
 	}
 	return &api.Empty{}, info, nil
 }
+
+// defaultHealthHandler implements the transport's built-in health endpoint.
+type defaultHealthHandler struct {
+	api.HealthServiceServer
+}
+
+// Ping returns an empty successful response without invoking application code.
+func (d *defaultHealthHandler) Ping(ctx context.Context, in *api.PingRequest) (*api.PingResponse, error) {
+	return &api.PingResponse{}, nil
+}

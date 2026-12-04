@@ -30,7 +30,10 @@ type Buffer = grpcx.Buffer
 // carries both the service name and the method list; the embedded connection is
 // what a matched call reaches.
 type ServiceDesc struct {
-	grpc.ServiceDesc
+	ServiceName string
+	// The pointer to the service interface. Used to check whether the user
+	// provided implementation satisfies the interface requirements.
+	Methods []grpc.MethodDesc
 	grpcx.ClientConnInterface
 }
 
@@ -51,15 +54,17 @@ type Client struct {
 // the connection the way grpcx.Dial takes them. Routes are matched in
 // registration order, and a failed resolve leaves the routes added earlier
 // alone — their connections stay open.
-func (c *Client) RegisterService(endpoint string, sd grpc.ServiceDesc, opts ...Option) error {
+func (c *Client) RegisterService(endpoint string, sd *grpc.ServiceDesc, opts ...Option) error {
 	cc, err := grpcx.Dial(endpoint, opts...)
 	if err != nil {
 		return err
 	}
-	c.desc = append(c.desc, ServiceDesc{
-		ServiceDesc:         sd,
+	desc := ServiceDesc{
+		ServiceName:         sd.ServiceName,
 		ClientConnInterface: cc,
-	})
+	}
+	desc.Methods = append(desc.Methods, sd.Methods...)
+	c.desc = append(c.desc, desc)
 	return nil
 }
 

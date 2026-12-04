@@ -64,9 +64,6 @@ type RoundTripper interface {
 	// The frames are written before RoundTrip returns, so the caller may reuse
 	// p as soon as RoundTrip has returned, whichever way the call ended.
 	RoundTrip(context.Context, []byte, ...CallOption) (Buffer, error)
-	// Ping sends an empty request to keep the connection from hitting the read
-	// deadline.
-	Ping(context.Context) error
 	grpc.ClientConnInterface
 	io.Closer
 }

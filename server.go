@@ -56,7 +56,8 @@ type Handler = transport.Handler
 type ServiceRegistrar = transport.ServiceRegistrar
 
 // Server accepts connections and serves each one with the built-in unary
-// dispatcher over the registered service.
+// dispatcher over every registered service. Each connection also exposes the
+// transport's built-in health service.
 type Server struct {
 	Handler
 	ServiceRegistrar

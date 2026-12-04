@@ -92,8 +92,6 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 	for _, o := range opts {
 		o(&opt)
 	}
-	codec := opt.defaultCodec()
-	opt.registeredCodecs = append(opt.registeredCodecs, codec)
 	rt := &client{
 		SendCloser: ch,
 		Options:    opt,
@@ -368,10 +366,8 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	// The half-close is best effort: a failure to send it is already covered by
 	// whatever error the call returns.
 	defer func() { _ = s.CloseSend() }()
-	// The header names encoding.Name unless a caller option overrides it:
-	// RoundTrip is the path Ping takes, and it passes no CallOption at all, so
-	// the default has to come from here for the peer to resolve the body codec
-	// under the same name.
+	// RoundTrip supplies the built-in content-subtype by default so the peer can
+	// resolve both the request and response body codecs.
 	in := api.CallOptions{}
 	s.apply(&in)
 	h, err := codec.Marshal(&in)
@@ -401,34 +397,21 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	return reply.Buffer, nil
 }
 
-// Ping keeps the connection active by running a RoundTrip with a nil payload,
-// so the request body is a zero-length frame. The header names no method, so
-// the server can only answer codes.Unimplemented; that answer counts as proof
-// the connection is alive, and every other error is propagated.
-//
-// A reply whose code is not OK has already been freed by RoundTrip. A peer that
-// answers a methodless ping with codes.OK returns a payload to Ping, and the
-// deferred Free below returns that buffer to its owner even though Ping has no
-// use for its bytes. The built-in dispatcher answers codes.Unimplemented, so the
-// successful-payload path is only for peers with different ping semantics.
+// Ping checks the connection by invoking the built-in HealthService/Ping method
+// with an empty PingRequest. A successful health response proves the peer is
+// responsive; every error, including codes.Unimplemented, is propagated.
 //
 // The balancer relies on Ping, so an idle connection never reaches the read
-// deadline.
-//
-// Its budget is min(Timeout(), Keepalive()), not the stream's read timeout: a
-// health check has to fail before the next one is due. Under the defaults that
-// is defaultTimeout, a third of the keepalive period.
+// deadline. Its budget is min(Timeout(), Keepalive()), not the stream's read
+// timeout: a health check has to fail before the next one is due. Under the
+// defaults that is defaultTimeout, a third of the keepalive period.
 func (c *client) Ping(ctx context.Context) error {
 	childCtx, cancel := context.WithTimeout(ctx, min(c.Timeout(), c.Keepalive()))
 	defer cancel()
-	b, err := c.RoundTrip(childCtx, nil)
-	if err != nil {
-		if status.Code(err) == codes.Unimplemented {
-			return nil
-		}
+	req, reply := &api.PingRequest{}, &api.PingResponse{}
+	if err := c.Invoke(childCtx, api.HealthService_Ping_FullMethodName, req, reply); err != nil {
 		return err
 	}
-	defer b.Free()
 	return nil
 }
 

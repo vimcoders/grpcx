@@ -177,15 +177,6 @@ func (o *Options) Timeout() time.Duration {
 	return o.timeout
 }
 
-// defaultCodec builds the built-in entry the transport registers under
-// encoding.Name, always as a pointer so the registry holds one shape
-// everywhere. It is a method rather than a package value so every dialed
-// transport and every server owns an entry of its own, and it returns no error
-// because there is nothing to resolve: the built-in format is protobuf.
-func (o *Options) defaultCodec() Codec {
-	return &defaultCodec{}
-}
-
 // RegisterCodec appends codec to the registry, wrapped so every value it
 // encodes stays off the frame pool. The entry is keyed by codec.Name(), which
 // is what a request header carries as its content-subtype; entries registered
@@ -219,6 +210,7 @@ func DefaultOptions() Options {
 		writeTimeout: defaultWriteTimeout,
 		keepalive:    defaultKeepalive,
 	}
+	opt.registeredCodecs = append(opt.registeredCodecs, &defaultCodec{})
 	return opt
 }
 

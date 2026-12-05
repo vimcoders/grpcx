@@ -156,10 +156,11 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 // declares the requested method path.
 func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 	desc := ServiceDesc{
-		srv:      srv,
-		Options:  so.Options,
-		unaryInt: so.unaryInt,
-		name:     sd.ServiceName,
+		srv:       srv,
+		Options:   so.Options,
+		unaryInt:  so.unaryInt,
+		streamInt: so.streamInt,
+		name:      sd.ServiceName,
 	}
 	desc.methods = append(desc.methods, sd.Methods...)
 	desc.streams = append(desc.streams, sd.Streams...)

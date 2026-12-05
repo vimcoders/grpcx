@@ -135,13 +135,18 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 // that RPC's Awake read the payload. For an unknown id it reads and frees the
 // payload itself, keeping the connection aligned for the next header.
 func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) error {
-	opts, err := decodeCallOptions(recv, codec)
+	p, err := recv.Recv()
 	if err != nil {
+		return err
+	}
+	defer p.Free()
+	var opts api.CallOptions
+	if err := codec.Unmarshal(p, &opts); err != nil {
 		return err
 	}
 	s := c.getStream(opts.StreamID)
 	if s != nil {
-		return s.Awake(ctx, recv, WithCallOptions(opts))
+		return s.Awake(ctx, recv, WithCallOptions(&opts))
 	}
 	b, err := recv.Recv()
 	if err != nil {

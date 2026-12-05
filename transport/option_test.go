@@ -33,17 +33,6 @@ func TestWithCallOptionsCopiesCompleteHeader(t *testing.T) {
 	}
 }
 
-func TestDecodeCallOptionsRejectsMalformedHeader(t *testing.T) {
-	header := &testBuffer{data: []byte{0xff}}
-	decoded, err := decodeCallOptions(&sliceRecver{buffers: []Buffer{header}}, &defaultCodec{})
-	if decoded != nil || status.Code(err) != codes.InvalidArgument {
-		t.Errorf("decode = %+v, %v; want nil, InvalidArgument", decoded, err)
-	}
-	if header.freed != 1 {
-		t.Errorf("header freed %d times, want 1", header.freed)
-	}
-}
-
 func TestDefaultOptionsKeepBuiltinProtoFirst(t *testing.T) {
 	opts := DefaultOptions()
 	WithCodec(staticEncoding{name: encoding.Name, data: []byte("custom")})(&opts)

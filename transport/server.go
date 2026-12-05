@@ -136,15 +136,15 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 	i := &interceptor{
 		Sender:  ch,
 		Options: so.Options,
-		Codec:   &defaultCodec{},
 		desc:    so.desc,
 	}
+	codec := &defaultCodec{}
 	for {
 		select {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			if err := i.interceptor(ctx, ch); err != nil {
+			if err := i.interceptor(ctx, ch, codec); err != nil {
 				return err
 			}
 		}
@@ -171,7 +171,6 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 // connection's sender, all registered services and the transport options, then
 // feeds it every request frame until the connection ends.
 type interceptor struct {
-	Codec
 	Options
 	Sender
 	desc []ServiceDesc
@@ -191,28 +190,16 @@ type interceptor struct {
 // preserves that subtype: sender's body-codec lookup then fails with
 // Unimplemented before writing a response. A body that fails to decode is a
 // plain handler error and becomes codes.Unknown on the wire.
-func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
-	opts, err := decodeCallOptions(recv, i.Codec)
+func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec) error {
+	p, err := recv.Recv()
 	if err != nil {
 		return err
 	}
-	// if s, ok := i.streams[opts.StreamID]; ok {
-	// 	s.Awake(ctx, recv, nil)
-	// 	return nil
-	// }
-	// for _, v := range i.desc {
-	// 	if v.name != n {
-	// 		continue
-	// 	}
-	// 	stream, err := v.createStream(ctx, opts)
-	// 	if err != nil {
-	// 		return err
-	// 	}
-	// 	if stream != nil {
-	// 		i.streams[opts.StreamID] = stream
-	// 		return nil
-	// 	}
-	// }
+	defer p.Free()
+	var opts api.CallOptions
+	if err := codec.Unmarshal(p, &opts); err != nil {
+		return err
+	}
 	s := sender{
 		Options: i.Options,
 		Sender:  i.Sender,
@@ -222,14 +209,14 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 		if v.name != n {
 			continue
 		}
-		reply, info, err := v.Handle(ctx, recv, opts)
+		reply, info, err := v.Handle(ctx, recv, &opts)
 		if err != nil {
 			return err
 		}
 		return s.send(reply, info)
 	}
 	sd := ServiceDesc{}
-	reply, info, err := sd.Handle(ctx, recv, opts)
+	reply, info, err := sd.Handle(ctx, recv, &opts)
 	if err != nil {
 		return err
 	}

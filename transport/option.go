@@ -47,24 +47,6 @@ func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	}
 }
 
-// decodeCallOptions reads and frees one header frame. The caller supplies the
-// header codec: client.Handle resolves encoding.Name from its registry, while
-// ServerOptions.Handle always supplies the built-in defaultCodec. The decoded
-// EncodingName applies to the body, not to this header lookup. Dispatch wraps
-// the result with WithCallOptions to retain metadata, deadline and status.
-func decodeCallOptions(recv Recver, codec Codec) (*api.CallOptions, error) {
-	p, err := recv.Recv()
-	if err != nil {
-		return nil, err
-	}
-	defer p.Free()
-	var opts api.CallOptions
-	if err := codec.Unmarshal(p, &opts); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	return &opts, nil
-}
-
 // WithCallOptions turns an already decoded request header into a CallOption,
 // so the handler sees the call it was dispatched from without re-parsing the
 // frame. Every field is copied, EncodingName included: it is the content-subtype

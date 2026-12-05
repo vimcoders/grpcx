@@ -157,10 +157,10 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 // declares the requested method path.
 func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 	desc := ServiceDesc{
-		srv:      srv,
-		Options:  so.Options,
-		unaryInt: so.unaryInt,
-		dir:      path.Join("/", sd.ServiceName),
+		srv:         srv,
+		Options:     so.Options,
+		unaryInt:    so.unaryInt,
+		ServiceName: sd.ServiceName,
 	}
 	desc.methods = append(desc.methods, sd.Methods...)
 	so.desc = append(so.desc, desc)
@@ -195,10 +195,10 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	if err != nil {
 		return err
 	}
-	dir := path.Dir(opts.FullMethodName)
 	s := sender{Options: i.Options, Sender: i.Sender}
+	_, n := path.Split(path.Dir(opts.FullMethodName))
 	for _, v := range i.desc {
-		if v.dir != dir {
+		if v.ServiceName != n {
 			continue
 		}
 		reply, info, err := v.Handle(ctx, recv, opts)
@@ -219,10 +219,10 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 // passed to each handler.
 type ServiceDesc struct {
 	Options
-	dir      string
-	srv      any
-	methods  []grpc.MethodDesc
-	unaryInt grpc.UnaryServerInterceptor
+	ServiceName string
+	srv         any
+	methods     []grpc.MethodDesc
+	unaryInt    grpc.UnaryServerInterceptor
 }
 
 func (sd ServiceDesc) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {

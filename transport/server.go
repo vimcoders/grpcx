@@ -31,7 +31,7 @@ type ServerOption func(c *ServerOptions)
 // are resolved through Options.
 type ServerOptions struct {
 	Options
-	desc      []ServiceDesc
+	desc      []desc
 	unaryInt  grpc.UnaryServerInterceptor
 	streamInt grpc.StreamServerInterceptor
 }
@@ -155,7 +155,7 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 // dispatch table. Registrations accumulate; lookup uses the first service that
 // declares the requested method path.
 func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
-	desc := ServiceDesc{
+	desc := desc{
 		srv:       srv,
 		Options:   so.Options,
 		unaryInt:  so.unaryInt,
@@ -173,7 +173,7 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 type interceptor struct {
 	Options
 	Sender
-	desc []ServiceDesc
+	desc []desc
 	// streams map[uint32]AwakeCloser
 }
 
@@ -209,14 +209,14 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec)
 		if v.name != n {
 			continue
 		}
-		reply, info, err := v.Handle(ctx, recv, &opts)
+		reply, info, err := v.unary(ctx, recv, &opts)
 		if err != nil {
 			return err
 		}
 		return s.send(reply, info)
 	}
-	sd := ServiceDesc{}
-	reply, info, err := sd.Handle(ctx, recv, &opts)
+	sd := desc{}
+	reply, info, err := sd.unary(ctx, recv, &opts)
 	if err != nil {
 		return err
 	}
@@ -225,7 +225,7 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec)
 
 // ServiceDesc stores full method paths, their handlers and the implementation
 // passed to each handler.
-type ServiceDesc struct {
+type desc struct {
 	Options
 	srv       any
 	name      string
@@ -235,11 +235,7 @@ type ServiceDesc struct {
 	streamInt grpc.StreamServerInterceptor
 }
 
-// func (sd ServiceDesc) createStream(_ context.Context, _ *api.CallOptions) (AwakeCloser, error) {
-// 	return nil, nil
-// }
-
-func (sd ServiceDesc) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
+func (sd desc) unary(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this

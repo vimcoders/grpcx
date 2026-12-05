@@ -1,18 +1,20 @@
 package transport
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"path"
-	"slices"
 	"time"
 
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 
 	"github.com/vimcoders/grpcx/encoding"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 )
 
 // ServerOption configures a ServerOptions.
@@ -153,14 +155,14 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 // RegisterService appends a service description and implementation to the
 // dispatch table. Registrations accumulate; lookup uses the first service that
 // declares the requested method path.
-func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, ss any) {
-	desc := ServiceDesc{imp: ss}
-	for _, v := range sd.Methods {
-		desc.Methods = append(desc.Methods, grpc.MethodDesc{
-			MethodName: path.Join("/", sd.ServiceName, v.MethodName),
-			Handler:    v.Handler,
-		})
+func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
+	desc := ServiceDesc{
+		srv:      srv,
+		Options:  so.Options,
+		unaryInt: so.unaryInt,
+		dir:      path.Join("/", sd.ServiceName),
 	}
+	desc.methods = append(desc.methods, sd.Methods...)
 	so.desc = append(so.desc, desc)
 }
 
@@ -193,28 +195,20 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	if err != nil {
 		return err
 	}
+	dir := path.Dir(opts.FullMethodName)
 	s := sender{Options: i.Options, Sender: i.Sender}
 	for _, v := range i.desc {
-		idx := slices.IndexFunc(v.Methods, func(e grpc.MethodDesc) bool {
-			return e.MethodName == opts.FullMethodName
-		})
-		if idx < 0 {
+		if v.dir != dir {
 			continue
 		}
-		d := defaultUnaryHandler{
-			Handler:  v.Methods[idx].Handler,
-			imp:      v.imp,
-			Options:  i.Options,
-			unaryInt: i.unaryInt,
-		}
-		reply, info, err := d.Handle(ctx, recv, opts)
+		reply, info, err := v.Handle(ctx, recv, opts)
 		if err != nil {
 			return err
 		}
 		return s.send(reply, info)
 	}
-	d := defaultEmptyHandler{}
-	reply, info, err := d.Handle(ctx, recv, opts)
+	sd := ServiceDesc{}
+	reply, info, err := sd.Handle(ctx, recv, opts)
 	if err != nil {
 		return err
 	}
@@ -224,8 +218,63 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 // ServiceDesc stores full method paths, their handlers and the implementation
 // passed to each handler.
 type ServiceDesc struct {
-	// Methods contains unary methods whose MethodName is "/service/method".
-	Methods []grpc.MethodDesc
-	// imp is the service implementation supplied to each method handler.
-	imp any
+	Options
+	dir      string
+	srv      any
+	methods  []grpc.MethodDesc
+	unaryInt grpc.UnaryServerInterceptor
+}
+
+func (sd ServiceDesc) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
+	// The reply header carries the request's stream id and content-subtype: the id
+	// puts the answer on the stream that asked, and the subtype lets the peer decode
+	// the body with the entry it chose. Code and Desc are left for a status this
+	// request does not name yet: zero is codes.OK.
+	b, err := recv.Recv()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer b.Free()
+	encodingName := cmp.Or(opts.EncodingName, encoding.Name)
+	info := &CallOptions{
+		Code:           uint32(codes.OK),
+		StreamID:       opts.StreamID,
+		EncodingName:   encodingName,
+		FullMethodName: opts.FullMethodName,
+	}
+	metadatas, err := metadata.ParsePairs(opts.Metadatas...)
+	if err != nil {
+		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()
+		return &api.Empty{}, info, nil
+	}
+	timeout := min(cmp.Or(time.Duration(opts.Timeout)*time.Millisecond, sd.timeout, defaultTimeout), defaultTimeout)
+	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
+	defer cancel()
+	// encodingName already replaces an empty subtype with encoding.Name. A miss
+	// becomes InvalidArgument in the reply options and the payload is freed. The
+	// dispatcher still cannot send that reply with the same unknown subtype.
+	codec, err := sd.GetCodec(encodingName)
+	if err != nil {
+		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()
+		return &api.Empty{}, info, nil
+	}
+	_, method := path.Split(opts.FullMethodName)
+	for _, v := range sd.methods {
+		if v.MethodName != method {
+			continue
+		}
+		dec := func(in any) error { return codec.Unmarshal(b, in) }
+		reply, err := v.Handler(sd.srv, timeoutCtx, dec, sd.unaryInt)
+		if err != nil {
+			info.Code, info.Desc = uint32(status.Code(err)), status.Convert(err).Message()
+			return &api.Empty{}, info, nil
+		}
+		if timeoutCtx.Err() != nil {
+			info.Code, info.Desc = uint32(codes.DeadlineExceeded), timeoutCtx.Err().Error()
+			return &api.Empty{}, info, nil
+		}
+		return reply, info, nil
+	}
+	info.Code, info.Desc = uint32(codes.Unimplemented), opts.FullMethodName
+	return &api.Empty{}, info, nil
 }

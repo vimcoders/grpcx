@@ -195,7 +195,10 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	if err != nil {
 		return err
 	}
-	s := sender{Options: i.Options, Sender: i.Sender}
+	s := sender{
+		Options: i.Options,
+		Sender:  i.Sender,
+	}
 	_, n := path.Split(path.Dir(opts.FullMethodName))
 	for _, v := range i.desc {
 		if v.ServiceName != n {

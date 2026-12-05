@@ -67,14 +67,6 @@ func UnaryServerInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOptio
 	}
 }
 
-// RegisterService returns an option that appends the service descriptor and its
-// implementation to the server's dispatch table.
-func RegisterService(sd *grpc.ServiceDesc, ss any) ServerOption {
-	return func(so *ServerOptions) {
-		so.RegisterService(sd, ss)
-	}
-}
-
 // WithServerCodec appends an unpooled body codec. Empty request subtypes
 // normalize to encoding.Name and replies reuse the normalized name. The built-in
 // proto entry is already first in DefaultOptions, so a custom codec named proto

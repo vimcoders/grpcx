@@ -174,6 +174,7 @@ type interceptor struct {
 	Options
 	Sender
 	desc []ServiceDesc
+	// streams map[uint32]AwakeCloser
 }
 
 // interceptor reads one request header and dispatches by full method path. A
@@ -194,6 +195,23 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	if err != nil {
 		return err
 	}
+	// if s, ok := i.streams[opts.StreamID]; ok {
+	// 	s.Awake(ctx, recv, nil)
+	// 	return nil
+	// }
+	// for _, v := range i.desc {
+	// 	if v.name != n {
+	// 		continue
+	// 	}
+	// 	stream, err := v.createStream(ctx, opts)
+	// 	if err != nil {
+	// 		return err
+	// 	}
+	// 	if stream != nil {
+	// 		i.streams[opts.StreamID] = stream
+	// 		return nil
+	// 	}
+	// }
 	s := sender{
 		Options: i.Options,
 		Sender:  i.Sender,
@@ -228,6 +246,10 @@ type ServiceDesc struct {
 	unaryInt  grpc.UnaryServerInterceptor
 	streamInt grpc.StreamServerInterceptor
 }
+
+// func (sd ServiceDesc) createStream(_ context.Context, _ *api.CallOptions) (AwakeCloser, error) {
+// 	return nil, nil
+// }
 
 func (sd ServiceDesc) Handle(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id

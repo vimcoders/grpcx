@@ -38,15 +38,15 @@ import (
 // directly. Header reports the request metadata the stream carries; Trailer
 // reports the last reply's metadata. Neither waits on the peer.
 type clientStream struct {
-	CallOption
-	Options
 	Sender
-	ctx          context.Context
-	c            chan *reply
-	cancel       context.CancelFunc
-	deleteStream func(id uint32)
-	imetadatas   []string
+	Options
 	sync.Once
+	CallOption
+	imetadatas   []string
+	c            chan *reply
+	deleteStream func(id uint32)
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 // Header returns the request metadata as gRPC metadata pairs. grpcx carries no

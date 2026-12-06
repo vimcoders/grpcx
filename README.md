@@ -124,7 +124,7 @@ server.RegisterService(&api.EchoService_ServiceDesc, &EchoHandler{})
 server.ListenAndServe(context.Background(), ":50051")
 
 // 客户端
-conn, _ := grpcx.Dial("localhost:50051")
+conn, _ := grpcx.Dial("EchoService:50051")
 client := api.NewEchoServiceClient(conn)
 resp, _ := client.Echo(context.Background(), &api.EchoRequest{Message: "hello"})
 ```

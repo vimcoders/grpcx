@@ -23,7 +23,7 @@ type CallOptions api.CallOptions
 // opts has none, so a header the transport built keeps its own stream. apply
 // never fills in a default, so "this header named no timeout" survives to the
 // call site: Invoke and RoundTrip fold the context deadline in, and
-// defaultUnaryHandler.Handle falls back to WithServerTimeout.
+// desc.unary falls back to WithServerTimeout.
 func (c *CallOptions) apply(opts *api.CallOptions) {
 	opts.Timeout = cmp.Or(c.Timeout, opts.Timeout)
 	opts.FullMethodName = cmp.Or(c.FullMethodName, opts.FullMethodName)
@@ -205,8 +205,8 @@ type sender struct {
 //
 // A header that names a subtype this registry does not hold fails with
 // Unimplemented. Callers normally fill the subtype first: RoundTrip and
-// createStream use encoding.Name, while defaultUnaryHandler normalizes an empty
-// request subtype before constructing its reply options.
+// createStream use encoding.Name, while desc.unary normalizes an empty request
+// subtype before constructing its reply options.
 //
 // m must be a value the body codec accepts. Nil is not one: the built-in entry
 // answers Unimplemented for it, again with nothing written.

@@ -169,14 +169,14 @@ type interceptor struct {
 	// streams map[uint32]AwakeCloser
 }
 
-// interceptor reads one request header and dispatches by full method path. A
-// matching unary method is handled by defaultUnaryHandler; every other path,
-// including a stream method, is consumed by defaultEmptyHandler and answered
-// with codes.Unimplemented. The selected handler reads and frees the payload.
+// interceptor reads one request header and dispatches by service and method
+// path. A matching service delegates to desc.unary, which consumes the body and
+// runs the first bare-method match. Unknown services and methods, including
+// stream methods, are consumed and answered with codes.Unimplemented.
 //
-// Codec is the request-header decoder installed by Handle, currently always the
-// built-in defaultCodec. Body lookup occurs in defaultUnaryHandler through the
-// registry. Success and handler failure are returned as response options and
+// codec is the request-header decoder installed by Handle, currently always the
+// built-in defaultCodec. Body lookup occurs in desc.unary through the registry.
+// Success and handler failure are returned as response options and
 // sent as a header/Empty-or-reply pair; sender errors propagate to Handle. An
 // unknown body subtype is marked InvalidArgument by the handler, but the reply
 // preserves that subtype: sender's body-codec lookup then fails with
@@ -207,7 +207,9 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec)
 		}
 		return s.send(reply, info)
 	}
-	sd := desc{}
+	// Unknown services still need the connection's codec registry so their body
+	// can be consumed and the Unimplemented response encoded.
+	sd := desc{Options: i.Options}
 	reply, info, err := sd.unary(ctx, recv, &opts)
 	if err != nil {
 		return err
@@ -215,8 +217,9 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec)
 	return s.send(reply, info)
 }
 
-// ServiceDesc stores full method paths, their handlers and the implementation
-// passed to each handler.
+// desc is one registered service: its name, unary and stream descriptors,
+// implementation and the options captured when RegisterService was called.
+// Unary dispatch matches the service name first, then the bare method name.
 type desc struct {
 	Options
 	srv       any

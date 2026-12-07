@@ -397,24 +397,6 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	return reply.Buffer, nil
 }
 
-// Ping checks the connection by invoking the built-in HealthService/Ping method
-// with an empty PingRequest. A successful health response proves the peer is
-// responsive; every error, including codes.Unimplemented, is propagated.
-//
-// The balancer relies on Ping, so an idle connection never reaches the read
-// deadline. Its budget is min(Timeout(), Keepalive()), not the stream's read
-// timeout: a health check has to fail before the next one is due. Under the
-// defaults that is defaultTimeout, a third of the keepalive period.
-func (c *client) Ping(ctx context.Context) error {
-	childCtx, cancel := context.WithTimeout(ctx, min(c.Timeout(), c.Keepalive()))
-	defer cancel()
-	req, reply := &api.PingRequest{}, &api.PingResponse{}
-	if err := c.Invoke(childCtx, api.HealthService_Ping_FullMethodName, req, reply); err != nil {
-		return err
-	}
-	return nil
-}
-
 // Close tears the transport down once: it cancels every live call, empties
 // the call table, then closes the connection, so a second call is a no-op.
 //

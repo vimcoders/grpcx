@@ -175,40 +175,6 @@ func TestClientRoundTripReturnsPeerStatus(t *testing.T) {
 	}
 }
 
-// TestClientPingUsesHealthService verifies both health outcomes.
-func TestClientPingUsesHealthService(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		code codes.Code
-		want codes.Code
-	}{{"ok", codes.OK, codes.OK}, {"unimplemented", codes.Unimplemented, codes.Unimplemented}} {
-		t.Run(test.name, func(t *testing.T) {
-			c, sender := newTestClient()
-			defer func() { _ = c.Close() }()
-			sawHealthMethod := false
-			sender.onSend = func() {
-				frames := sender.sentFrames()
-				header := &api.CallOptions{}
-				if err := (&defaultCodec{}).Unmarshal(emptyBuffer(frames[0]), header); err == nil {
-					sawHealthMethod = header.FullMethodName == api.HealthService_Ping_FullMethodName
-				}
-				s := c.getStream(1).(*clientStream)
-				s.c <- &reply{Buffer: testMessageBuffer(t, &api.PingResponse{}), CallOption: WithCallOptions(&api.CallOptions{Code: uint32(test.code)})}
-			}
-			err := c.Ping(context.Background())
-			if !sawHealthMethod {
-				t.Error("Ping did not invoke HealthService/Ping")
-			}
-			if test.want == codes.OK && err != nil {
-				t.Errorf("Ping = %v, want nil", err)
-			}
-			if test.want != codes.OK && status.Code(err) != test.want {
-				t.Errorf("Ping code = %v, want %v", status.Code(err), test.want)
-			}
-		})
-	}
-}
-
 // TestClientCloseCancelsEveryRPC verifies idempotent teardown.
 func TestClientCloseCancelsEveryRPC(t *testing.T) {
 	c, sender := newTestClient()

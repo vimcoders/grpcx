@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/resolver"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
@@ -14,8 +15,8 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// fakeRT stands in for one dialed backend: Ping reports what the test
-// configured and every other call is a no-op.
+// fakeRT stands in for one dialed backend: its HealthService/Ping response is
+// configurable and every other call is a no-op.
 type fakeRT struct {
 	pingErr error
 	pings   int
@@ -26,15 +27,13 @@ func (f *fakeRT) RoundTrip(context.Context, []byte, ...transport.CallOption) (tr
 	return nil, nil
 }
 
-// Ping implements transport.RoundTripper.
-func (f *fakeRT) Ping(context.Context) error {
+// Invoke implements the health RPC used by RoundRobin.Ping.
+func (f *fakeRT) Invoke(_ context.Context, method string, _, _ any, _ ...grpc.CallOption) error {
+	if method != api.HealthService_Ping_FullMethodName {
+		return status.Unimplemented.Err()
+	}
 	f.pings++
 	return f.pingErr
-}
-
-// Invoke implements grpc.ClientConnInterface.
-func (f *fakeRT) Invoke(context.Context, string, any, any, ...grpc.CallOption) error {
-	return nil
 }
 
 // NewStream implements grpc.ClientConnInterface.

@@ -76,13 +76,10 @@ func WithMaxStreams(n uint32) Option {
 	}
 }
 
-// WithTimeout sets Options.timeout, the value Options.Timeout reports. Only
-// Ping reads it, capping its budget at Keepalive(). A unary call ends at
-// WithReadTimeout or the caller's earlier deadline; createStream derives a
-// cancellable context without adding either timeout. The server uses this value
-// as the fallback for a header that names no timeout, then caps the handler at
-// defaultTimeout. The header timeout comes from the caller's context deadline.
-// Zero falls back to defaultTimeout.
+// WithTimeout stores the server fallback for a request whose header names no
+// timeout; desc.unary still caps that fallback at defaultTimeout. Current client
+// unary calls use WithReadTimeout or the caller's earlier deadline, and
+// createStream adds no timeout. Zero restores defaultTimeout.
 func WithTimeout(d time.Duration) Option {
 	return func(t *Options) {
 		t.timeout = cmp.Or(d, defaultTimeout)
@@ -144,8 +141,8 @@ func (o *Options) Keepalive() time.Duration {
 	return o.keepalive
 }
 
-// Timeout returns the per-request timeout set by WithTimeout. Only Ping reads
-// it, and it caps the value at Keepalive().
+// Timeout returns the fallback handler timeout stored by WithTimeout. The
+// client does not apply this value to its RPCs.
 func (o *Options) Timeout() time.Duration {
 	return o.timeout
 }

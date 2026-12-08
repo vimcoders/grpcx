@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"net"
-	"path"
 	"testing"
 	"time"
 
@@ -22,11 +21,12 @@ var _ grpcx.ClientConnInterface = (*Client)(nil)
 // fakeConn records what the router hands it and returns whatever the test
 // configured.
 type fakeConn struct {
-	invoked []string
-	streams []string
-	rtCalls int
-	closes  int
-	err     error
+	invoked          []string
+	streams          []string
+	roundTripMethods []string
+	rtCalls          int
+	closes           int
+	err              error
 }
 
 // Invoke implements grpc.ClientConnInterface.
@@ -46,8 +46,11 @@ func (f *fakeConn) NewStream(_ context.Context, _ *grpc.StreamDesc, method strin
 }
 
 // RoundTrip implements grpcx.ClientConnInterface.
-func (f *fakeConn) RoundTrip(_ context.Context, _ []byte, _ ...grpcx.CallOption) (grpcx.Buffer, error) {
+func (f *fakeConn) RoundTrip(_ context.Context, _ []byte, opts ...grpcx.CallOption) (grpcx.Buffer, error) {
 	f.rtCalls++
+	header := &api.CallOptions{}
+	grpcx.MergeCallOptions(header, opts...)
+	f.roundTripMethods = append(f.roundTripMethods, header.FullMethodName)
 	return nil, f.err
 }
 
@@ -66,20 +69,19 @@ func service(name string, methods ...string) *grpc.ServiceDesc {
 	return sd
 }
 
-// route converts a gRPC descriptor to the router's current method-list form.
-func route(sd *grpc.ServiceDesc, conn grpcx.ClientConnInterface) ServiceDesc {
-	desc := ServiceDesc{ClientConnInterface: conn}
+// route converts a gRPC descriptor to the router's current private route form.
+func route(sd *grpc.ServiceDesc, conn grpcx.ClientConnInterface) desc {
+	d := desc{name: sd.ServiceName, cc: conn}
 	for _, method := range sd.Methods {
-		desc.Methods = append(desc.Methods, method.MethodName)
-		desc.FullMethods = append(desc.FullMethods, path.Join("/", sd.ServiceName, method.MethodName))
+		d.methods = append(d.methods, method.MethodName)
 	}
-	return desc
+	return d
 }
 
 // twoRoutes routes /api.EchoService/Echo to a and /api.PingService/Ping to b.
 func twoRoutes() (*Client, *fakeConn, *fakeConn) {
 	a, b := &fakeConn{}, &fakeConn{}
-	c := &Client{desc: []ServiceDesc{
+	c := &Client{desc: []desc{
 		route(service("api.EchoService", "Echo"), a),
 		route(service("api.PingService", "Ping"), b),
 	}}
@@ -103,7 +105,7 @@ func TestRoundTripRoutesByMethodName(t *testing.T) {
 // service that carries the right name but not the method is not selected.
 func TestRoundTripSkipsRoutesWithoutTheMethod(t *testing.T) {
 	a := &fakeConn{}
-	c := &Client{desc: []ServiceDesc{
+	c := &Client{desc: []desc{
 		route(service("api.EchoService", "Other"), a),
 	}}
 	opt := &grpcx.CallOptions{FullMethodName: "/api.EchoService/Echo"}
@@ -130,7 +132,7 @@ func TestRoundTripWithNoOptionsIsUnimplemented(t *testing.T) {
 func TestRoundTripPropagatesTheRouteError(t *testing.T) {
 	boom := status.Unavailable.Err()
 	a := &fakeConn{err: boom}
-	c := &Client{desc: []ServiceDesc{route(service("api.EchoService", "Echo"), a)}}
+	c := &Client{desc: []desc{route(service("api.EchoService", "Echo"), a)}}
 	opt := &grpcx.CallOptions{FullMethodName: "/api.EchoService/Echo"}
 	if _, err := c.RoundTrip(context.Background(), nil, opt); status.Code(err) != codes.Unavailable {
 		t.Errorf("code = %v, want Unavailable", status.Code(err))
@@ -148,6 +150,9 @@ func TestRoundTripFallsBackToABareMethodName(t *testing.T) {
 	if b.rtCalls != 1 || a.rtCalls != 0 {
 		t.Errorf("round trips a=%d b=%d, want a=0 b=1", a.rtCalls, b.rtCalls)
 	}
+	if got := b.roundTripMethods[0]; got != "/api.PingService/Ping" {
+		t.Errorf("forwarded method = %q, want canonical PingService path", got)
+	}
 }
 
 // TestRoundTripBareNameResolvesByRegistrationOrder covers the ambiguity: two
@@ -155,7 +160,7 @@ func TestRoundTripFallsBackToABareMethodName(t *testing.T) {
 // registered and the later one is never consulted.
 func TestRoundTripBareNameResolvesByRegistrationOrder(t *testing.T) {
 	first, second := &fakeConn{}, &fakeConn{}
-	c := &Client{desc: []ServiceDesc{
+	c := &Client{desc: []desc{
 		route(service("api.EchoService", "Echo"), first),
 		route(service("api.PingService", "Echo"), second),
 	}}
@@ -165,6 +170,20 @@ func TestRoundTripBareNameResolvesByRegistrationOrder(t *testing.T) {
 	}
 	if first.rtCalls != 1 || second.rtCalls != 0 {
 		t.Errorf("round trips first=%d second=%d, want first=1 second=0", first.rtCalls, second.rtCalls)
+	}
+}
+
+// TestRoundTripUnknownServiceFallsBackToMethod covers the second matching pass:
+// it uses the final path segment even when the caller supplied a service, then
+// rewrites the forwarded header to the selected route's canonical path.
+func TestRoundTripUnknownServiceFallsBackToMethod(t *testing.T) {
+	c, a, b := twoRoutes()
+	opt := &grpcx.CallOptions{FullMethodName: "/api.UnknownService/Ping"}
+	if _, err := c.RoundTrip(context.Background(), nil, opt); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if a.rtCalls != 0 || b.rtCalls != 1 || b.roundTripMethods[0] != "/api.PingService/Ping" {
+		t.Errorf("routes/method = %d/%d/%q", a.rtCalls, b.rtCalls, b.roundTripMethods[0])
 	}
 }
 
@@ -187,7 +206,7 @@ func TestInvokeRoutesByMethodName(t *testing.T) {
 func TestInvokePropagatesTheRouteError(t *testing.T) {
 	boom := status.Unavailable.Err()
 	a := &fakeConn{err: boom}
-	c := &Client{desc: []ServiceDesc{route(service("api.EchoService", "Echo"), a)}}
+	c := &Client{desc: []desc{route(service("api.EchoService", "Echo"), a)}}
 	if err := c.Invoke(context.Background(), "/api.EchoService/Echo", nil, nil); status.Code(err) != codes.Unavailable {
 		t.Errorf("code = %v, want Unavailable", status.Code(err))
 	}
@@ -267,7 +286,7 @@ func TestNewStreamRejectsUnknownMethods(t *testing.T) {
 func TestNewStreamForwardsToTheOwningRoute(t *testing.T) {
 	boom := status.Unavailable.Err()
 	a := &fakeConn{err: boom}
-	c := &Client{desc: []ServiceDesc{
+	c := &Client{desc: []desc{
 		route(service("api.EchoService", "Watch"), a),
 	}}
 	stream, err := c.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch"}, "/api.EchoService/Watch")
@@ -286,7 +305,7 @@ func TestNewStreamForwardsToTheOwningRoute(t *testing.T) {
 // the bare method name the framed path accepts never matches a stream.
 func TestNewStreamRequiresTheCanonicalForm(t *testing.T) {
 	a := &fakeConn{}
-	c := &Client{desc: []ServiceDesc{
+	c := &Client{desc: []desc{
 		route(service("api.EchoService", "Watch"), a),
 	}}
 	if _, err := c.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch"}, "Watch"); status.Code(err) != codes.Unimplemented {

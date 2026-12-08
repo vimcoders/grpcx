@@ -65,8 +65,8 @@ func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 
 // DialContext connects to endpoint over TCP, applies opts to both the
 // transport configuration and the connection, then starts the receive loop.
-// The dial itself runs under defaultTimeout, not WithTimeout: that option
-// only reaches Ping, so a slow dial is bounded by the package default.
+// The dial itself always runs under defaultTimeout; WithTimeout configures the
+// stored server-style handler fallback and does not bound dialing or client RPCs.
 //
 // opts are applied twice: once inside newChannel for the connection and once to
 // the client's own Options. DefaultOptions has already installed the built-in

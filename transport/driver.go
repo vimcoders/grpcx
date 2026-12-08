@@ -29,12 +29,11 @@ const (
 	// defaultMaxStreams is the default maximum number of concurrent streams
 	// per connection.
 	defaultMaxStreams = math.MaxUint16
-	// defaultTimeout is the default per-request timeout stored in Options, the
-	// value defaultWriteTimeout derives from, and the starting point of a ping's
-	// budget. Unary calls do not run under it: they are cut at
-	// defaultReadTimeout, and the server caps a unary handler at defaultTimeout
-	// after the header/WithServerTimeout fallback. createStream adds no timeout
-	// of its own. Ping caps its budget at defaultKeepalive.
+	// defaultTimeout is the default value stored in Options and the basis of
+	// defaultWriteTimeout. Client unary calls instead use defaultReadTimeout or
+	// the caller's earlier deadline, and createStream adds no timeout. The server
+	// caps each handler at defaultTimeout after applying the header timeout or
+	// WithServerTimeout fallback.
 	defaultTimeout = time.Second
 	// defaultReadTimeout bounds how long the reader waits for the next frame
 	// before treating the connection as dead. It must stay well above the

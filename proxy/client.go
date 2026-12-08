@@ -25,17 +25,13 @@ type CallOption = grpcx.CallOption
 // Buffer is grpcx.Buffer, one frame payload and the right to free it.
 type Buffer = grpcx.Buffer
 
-// ServiceDesc is one route: the method names declared by a gRPC service and the
-// connection those methods are forwarded to. Methods contains bare method names,
-// while FullMethods contains canonical "/service/method" paths.
-type ServiceDesc struct {
-	// Methods contains the bare method names used by RoundTrip's fallback match.
-	Methods []string
-	// FullMethods contains canonical paths used by Invoke, NewStream and the
-	// first RoundTrip matching pass.
-	FullMethods []string
+// desc is one private route: a service name, its bare unary method names and
+// the backend connection. The package no longer exposes a ServiceDesc type.
+type desc struct {
+	name    string
+	methods []string
 	// ClientConnInterface is the backend connection for this route.
-	grpcx.ClientConnInterface
+	cc grpcx.ClientConnInterface
 }
 
 // Client is the router: it holds every route and matches a call against them in
@@ -44,7 +40,7 @@ type ServiceDesc struct {
 // The zero value is usable: RegisterService adds routes to it, and calls made
 // before registration return Unimplemented rather than reaching that nil field.
 type Client struct {
-	desc []ServiceDesc
+	desc []desc
 	grpcx.ClientConnInterface
 }
 
@@ -60,38 +56,48 @@ func (c *Client) RegisterService(endpoint string, sd *grpc.ServiceDesc, opts ...
 	if err != nil {
 		return err
 	}
-	desc := ServiceDesc{
-		ClientConnInterface: cc,
-	}
+	var d []string
 	for _, v := range sd.Methods {
-		desc.Methods = append(desc.Methods, v.MethodName)
-		desc.FullMethods = append(desc.FullMethods, path.Join("/", sd.ServiceName, v.MethodName))
+		d = append(d, v.MethodName)
 	}
-	c.desc = append(c.desc, desc)
+	c.desc = append(c.desc, desc{
+		cc:      cc,
+		methods: d,
+		name:    sd.ServiceName,
+	})
 	return nil
 }
 
-// RoundTrip forwards a framed call to the route whose descriptor declares the
-// method named in the call options. The options are merged before matching, so
-// a FullMethodName set by any CallOption counts. Matching tries the canonical
-// "/service/method" form first and then falls back to a bare method name: when
-// the call names only the method, the first route that declares it wins, so two
-// services sharing a method name resolve by registration order. A call that names
-// no method, and one no route declares, are both reported as Unimplemented.
+// RoundTrip first matches both the service and method extracted from
+// FullMethodName. If that pass misses, it matches only the final path segment,
+// even when the input contained an unknown service; the forwarded options then
+// append a canonical "/matched-service/method" name. Ambiguous bare or unknown-
+// service calls resolve by registration order. Empty and unknown methods return
+// Unimplemented.
 func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
 	var opt api.CallOptions
 	grpcx.MergeCallOptions(&opt, opts...)
+	_, m := path.Split(opt.FullMethodName)
+	_, n := path.Split(path.Dir(opt.FullMethodName))
 	for _, v := range c.desc {
-		if ok := slices.Contains(v.FullMethods, opt.FullMethodName); !ok {
+		if v.name != n {
 			continue
 		}
-		return v.RoundTrip(ctx, b, opts...)
+		if ok := slices.Contains(v.methods, m); !ok {
+			continue
+		}
+		return v.cc.RoundTrip(ctx, b, &grpcx.CallOptions{
+			FullMethodName: opt.FullMethodName,
+		})
 	}
 	for _, v := range c.desc {
-		if ok := slices.Contains(v.Methods, opt.FullMethodName); !ok {
+		if ok := slices.Contains(v.methods, m); !ok {
 			continue
 		}
-		return v.RoundTrip(ctx, b, opts...)
+		mn := path.Join("/", v.name, m)
+		return v.cc.RoundTrip(ctx, b, &grpcx.CallOptions{
+			FullMethodName: mn,
+		})
 	}
 	return nil, status.Unimplemented.Err()
 }
@@ -102,11 +108,16 @@ func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 // never matches. A method no route declares is reported as Unimplemented, the
 // same way RoundTrip reports a framed miss.
 func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, opts ...grpc.CallOption) error {
+	_, m := path.Split(method)
+	_, n := path.Split(path.Dir(method))
 	for _, v := range c.desc {
-		if ok := slices.Contains(v.FullMethods, method); !ok {
+		if v.name != n {
 			continue
 		}
-		return v.Invoke(ctx, method, req, reply, opts...)
+		if ok := slices.Contains(v.methods, m); !ok {
+			continue
+		}
+		return v.cc.Invoke(ctx, method, req, reply, opts...)
 	}
 	return status.Unimplemented.Err()
 }
@@ -116,12 +127,17 @@ func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, 
 // rejection: the selected connection decides which descriptor shapes it
 // supports (the transport rejects server streams), and a method no route
 // declares is reported as Unimplemented.
-func (c *Client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+func (c *Client) NewStream(ctx context.Context, sd *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	_, m := path.Split(method)
+	_, n := path.Split(path.Dir(method))
 	for _, v := range c.desc {
-		if ok := slices.Contains(v.FullMethods, method); !ok {
+		if v.name != n {
 			continue
 		}
-		return v.NewStream(ctx, desc, method, opts...)
+		if ok := slices.Contains(v.methods, m); !ok {
+			continue
+		}
+		return v.cc.NewStream(ctx, sd, method, opts...)
 	}
 	return nil, status.Unimplemented.Err()
 }
@@ -130,7 +146,7 @@ func (c *Client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method st
 // error is discarded.
 func (c *Client) Close() error {
 	for _, v := range c.desc {
-		_ = v.Close()
+		_ = v.cc.Close()
 	}
 	return nil
 }

@@ -182,7 +182,7 @@ type interceptor struct {
 // preserves that subtype: sender's body-codec lookup then fails with
 // Unimplemented before writing a response. A body that fails to decode is a
 // plain handler error and becomes codes.Unknown on the wire.
-func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec) error {
+func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec) error {
 	p, err := recv.Recv()
 	if err != nil {
 		return err
@@ -193,15 +193,15 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec)
 		return err
 	}
 	s := sender{
-		Options: i.Options,
-		Sender:  i.Sender,
+		Options: interceptor.Options,
+		Sender:  interceptor.Sender,
 	}
 	_, n := path.Split(path.Dir(opts.FullMethodName))
-	for _, v := range i.desc {
-		if v.name != n {
+	for i := range interceptor.desc {
+		if interceptor.desc[i].name != n {
 			continue
 		}
-		reply, info, err := v.unary(ctx, recv, &opts)
+		reply, info, err := interceptor.desc[i].unary(ctx, recv, &opts)
 		if err != nil {
 			return err
 		}
@@ -209,7 +209,7 @@ func (i *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec)
 	}
 	// Unknown services still need the connection's codec registry so their body
 	// can be consumed and the Unimplemented response encoded.
-	sd := desc{Options: i.Options}
+	sd := desc{Options: interceptor.Options}
 	reply, info, err := sd.unary(ctx, recv, &opts)
 	if err != nil {
 		return err

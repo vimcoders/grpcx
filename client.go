@@ -67,11 +67,11 @@ func WithUnaryClientInterceptor(i UnaryClientInterceptor) Option {
 	}
 }
 
-// WithTimeout stores the transport timeout used by Ping, capped at the
-// keepalive period. Unary RPCs are additionally bounded by readTimeout or the
-// caller's earlier deadline; createStream adds no read timeout of its own. On
-// the server this value is the fallback request-handler timeout. Zero restores
-// the default.
+// WithTimeout stores Options.timeout on each dialed transport. Current client
+// RPCs do not read that field: unary calls use readTimeout or the caller's
+// earlier deadline, and createStream adds no timeout of its own. The same
+// transport option is used on servers as the fallback handler timeout. Zero
+// restores the default.
 func WithTimeout(d time.Duration) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithTimeout(d))

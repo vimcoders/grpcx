@@ -2,10 +2,13 @@ package grpcx_test
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/vimcoders/grpcx/metadata"
+	"github.com/vimcoders/grpcx/status"
+	"golang.org/x/time/rate"
 
 	"github.com/vimcoders/grpcx/generated/api"
 
@@ -17,6 +20,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 )
 
 var (
@@ -87,9 +91,13 @@ func Benchmark1024K(b *testing.B) {
 }
 
 func OtelUnaryServerInterceptor() grpc.UnaryServerInterceptor {
+	lim := rate.NewLimiter(math.MaxUint16, 0)
 	var tracer = otel.Tracer("grpc-client-retries")
 	var propagator = otel.GetTextMapPropagator()
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		if ok := lim.Allow(); !ok {
+			return nil, status.Error(codes.ResourceExhausted, codes.ResourceExhausted.String())
+		}
 		if md, ok := metadata.GetMetadata(ctx); ok {
 			carrier := propagation.MapCarrier(md)
 			childCtx, span := tracer.Start(propagator.Extract(ctx, carrier), "ttrpc.server.handle",

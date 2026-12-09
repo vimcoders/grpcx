@@ -29,7 +29,7 @@ type Buffer = grpcx.Buffer
 type desc struct {
 	name    string
 	methods []string
-	// ClientConnInterface is the backend connection for this route.
+	// cc is the backend connection for this route.
 	cc grpcx.ClientConnInterface
 }
 

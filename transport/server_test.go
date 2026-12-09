@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -33,7 +34,7 @@ func passThroughUnary(ctx context.Context, request any, _ *grpc.UnaryServerInfo,
 func newTestInterceptor(recorder *recordingSender) *interceptor {
 	so := DefaultServerOptions()
 	so.RegisterService(&api.EchoService_ServiceDesc, &testEchoServer{})
-	return &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
+	return &interceptor{Options: so.Options, Sender: recorder, desc: so.desc, Codec: &defaultCodec{}}
 }
 
 // requestFrames builds one tracked header/body pair.
@@ -59,7 +60,7 @@ func responseFrames(t testing.TB, recorder *recordingSender) (*api.CallOptions, 
 
 func dispatchTestRequest(t testing.TB, i *interceptor, recv *sliceRecver) error {
 	t.Helper()
-	return i.interceptor(context.Background(), recv, &defaultCodec{})
+	return i.interceptor(context.Background(), recv)
 }
 
 func TestServerInterceptorServesUnary(t *testing.T) {
@@ -114,7 +115,7 @@ func TestServerInterceptorRoutesMultipleServices(t *testing.T) {
 			},
 		}},
 	}, nil)
-	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
+	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc, Codec: &defaultCodec{}}
 	recv, _ := requestFrames(t, &api.CallOptions{
 		StreamID: 8, FullMethodName: "/api.OtherService/Echo", EncodingName: encoding.Name,
 	}, &api.EchoRequest{Message: "route"})
@@ -149,14 +150,28 @@ func TestServerInterceptorReturnsUnimplemented(t *testing.T) {
 	}
 }
 
-func TestServerInterceptorRejectsMalformedHeaderBeforeBody(t *testing.T) {
+// TestServerInterceptorFreesBothFramesForMalformedHeader verifies the new read
+// boundary: both frames are acquired before header decoding and always released.
+func TestServerInterceptorFreesBothFramesForMalformedHeader(t *testing.T) {
 	recorder := &recordingSender{}
 	header := &testBuffer{data: []byte{0xff}}
-	body := &testBuffer{data: []byte("unread")}
+	body := &testBuffer{data: []byte("body")}
 	recv := &sliceRecver{buffers: []Buffer{header, body}}
 	err := dispatchTestRequest(t, newTestInterceptor(recorder), recv)
-	if err == nil || recv.calls != 1 || header.freed != 1 || body.freed != 0 || len(recorder.sentFrames()) != 0 {
+	if err == nil || recv.calls != 2 || header.freed != 1 || body.freed != 1 || len(recorder.sentFrames()) != 0 {
 		t.Errorf("error/calls/frees/frames = %v/%d/%d/%d/%d", err, recv.calls, header.freed, body.freed, len(recorder.sentFrames()))
+	}
+}
+
+// TestServerInterceptorFreesHeaderWhenBodyReadFails verifies ownership of the
+// header even when no complete request pair can be dispatched.
+func TestServerInterceptorFreesHeaderWhenBodyReadFails(t *testing.T) {
+	recorder := &recordingSender{}
+	header := testMessageBuffer(t, &api.CallOptions{})
+	recv := &sliceRecver{buffers: []Buffer{header}, err: io.ErrUnexpectedEOF}
+	err := dispatchTestRequest(t, newTestInterceptor(recorder), recv)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || recv.calls != 2 || header.freed != 1 || len(recorder.sentFrames()) != 0 {
+		t.Errorf("error/calls/header frees/frames = %v/%d/%d/%d", err, recv.calls, header.freed, len(recorder.sentFrames()))
 	}
 }
 
@@ -171,7 +186,7 @@ func TestServerInterceptorUnknownCodecStopsBeforeResponse(t *testing.T) {
 	}
 }
 
-func TestDescUnaryMapsHandlerError(t *testing.T) {
+func TestDescHandleMapsHandlerError(t *testing.T) {
 	d := desc{
 		Options: DefaultOptions(),
 		methods: []grpc.MethodDesc{{
@@ -183,7 +198,7 @@ func TestDescUnaryMapsHandlerError(t *testing.T) {
 		unaryInt: passThroughUnary,
 	}
 	payload := testMessageBuffer(t, &api.EchoRequest{})
-	value, info, err := d.unary(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, &api.CallOptions{
+	value, info, err := d.Handle(context.Background(), payload, &api.CallOptions{
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
 	})
 	if err != nil {
@@ -194,10 +209,10 @@ func TestDescUnaryMapsHandlerError(t *testing.T) {
 	}
 }
 
-func TestDescUnaryValidatesMetadata(t *testing.T) {
+func TestDescHandleValidatesMetadata(t *testing.T) {
 	d := desc{Options: DefaultOptions(), unaryInt: passThroughUnary}
 	payload := testMessageBuffer(t, &api.EchoRequest{})
-	value, info, err := d.unary(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, &api.CallOptions{
+	value, info, err := d.Handle(context.Background(), payload, &api.CallOptions{
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name, Metadatas: []string{"odd"},
 	})
 	if err != nil {
@@ -209,7 +224,7 @@ func TestDescUnaryValidatesMetadata(t *testing.T) {
 	}
 }
 
-func TestDescUnaryPassesMetadataToHandler(t *testing.T) {
+func TestDescHandlePassesMetadataToHandler(t *testing.T) {
 	d := desc{
 		Options: DefaultOptions(),
 		methods: []grpc.MethodDesc{{
@@ -228,7 +243,7 @@ func TestDescUnaryPassesMetadataToHandler(t *testing.T) {
 		unaryInt: passThroughUnary,
 	}
 	payload := testMessageBuffer(t, &api.EchoRequest{})
-	value, info, err := d.unary(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, &api.CallOptions{
+	value, info, err := d.Handle(context.Background(), payload, &api.CallOptions{
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
 		Metadatas: []string{"request-key", "request-value"},
 	})
@@ -240,7 +255,7 @@ func TestDescUnaryPassesMetadataToHandler(t *testing.T) {
 	}
 }
 
-func TestDescUnaryEnforcesHeaderDeadline(t *testing.T) {
+func TestDescHandleEnforcesHeaderDeadline(t *testing.T) {
 	d := desc{
 		Options: DefaultOptions(),
 		methods: []grpc.MethodDesc{{
@@ -257,7 +272,7 @@ func TestDescUnaryEnforcesHeaderDeadline(t *testing.T) {
 	}
 	payload := testMessageBuffer(t, &api.EchoRequest{})
 	start := time.Now()
-	value, info, err := d.unary(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, &api.CallOptions{
+	value, info, err := d.Handle(context.Background(), payload, &api.CallOptions{
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name, Timeout: 1,
 	})
 	if err != nil {

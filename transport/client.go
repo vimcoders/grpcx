@@ -171,9 +171,9 @@ func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) erro
 // Call options are merged into the header after the allocated id and
 // encoding.Name are set. They can name the method, service, timeout, metadata,
 // status and body subtype, but cannot move the call onto another stream. Invoke
-// and RoundTrip pass the method that way. The call context is cut at readTimeout,
-// caller deadline further out never widens the call. Options.timeout does not
-// apply here.
+// and RoundTrip pass the method that way. The call context is cut at readTimeout
+// or the caller's earlier deadline; a later caller deadline never widens the
+// call. Options.timeout does not apply here.
 func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()

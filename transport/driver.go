@@ -55,10 +55,10 @@ const (
 // creates supported client streams. Health checks use Invoke through the
 // generated HealthService client. Implementations are safe for concurrent use.
 type RoundTripper interface {
-	// RoundTrip sends p as one payload frame on a fresh stream and returns the
-	// reply payload as a Buffer the caller owns and frees. The bytes go on the
-	// wire as given: p is a message body the caller already has, not an object
-	// to encode.
+	// RoundTrip sends method in the request header and p as one payload frame on
+	// a fresh stream. The explicit method is authoritative: later CallOptions
+	// cannot replace it. The reply Buffer is owned and freed by the caller, while
+	// p's bytes go on the wire unchanged for relays that do not interpret them.
 	//
 	// The frames are written before RoundTrip returns, so the caller may reuse
 	// p as soon as RoundTrip has returned, whichever way the call ended.

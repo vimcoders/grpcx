@@ -129,14 +129,14 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 		Sender:  ch,
 		Options: so.Options,
 		desc:    so.desc,
+		Codec:   &defaultCodec{},
 	}
-	codec := &defaultCodec{}
 	for {
 		select {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			if err := i.interceptor(ctx, ch, codec); err != nil {
+			if err := i.interceptor(ctx, ch); err != nil {
 				return err
 			}
 		}
@@ -144,8 +144,8 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 }
 
 // RegisterService appends a service description and implementation to the
-// dispatch table. Registrations accumulate; lookup uses the first service that
-// declares the requested method path.
+// dispatch table. Registrations accumulate. Dispatch selects the first matching
+// service name, then searches that registration's unary methods.
 func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 	desc := desc{
 		srv:       srv,
@@ -159,37 +159,50 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 	so.desc = append(so.desc, desc)
 }
 
-// interceptor is the per-connection dispatcher. Handle builds one with the
-// connection's sender, all registered services and the transport options, then
-// feeds it every request frame until the connection ends.
+// interceptor is the per-connection dispatcher. ServerOptions.Handle builds one
+// with the connection's sender, registered services, transport options and the
+// header codec, then feeds it request frame pairs until the connection ends.
 type interceptor struct {
 	Options
 	Sender
 	desc []desc
+	Codec
 	// streams map[uint32]AwakeCloser
 }
 
-// interceptor reads one request header and dispatches by service and method
-// path. A matching service delegates to desc.unary, which consumes the body and
-// runs the first bare-method match. Unknown services and methods, including
-// stream methods, are consumed and answered with codes.Unimplemented.
+// interceptor reads and takes ownership of one request header/body pair, then
+// delegates decoding and dispatch to Handle. A matching service runs desc.Handle;
+// unknown services and methods, including stream methods, are answered with
+// codes.Unimplemented.
 //
-// codec is the request-header decoder installed by Handle, currently always the
-// built-in defaultCodec. Body lookup occurs in desc.unary through the registry.
-// Success and handler failure are returned as response options and
-// sent as a header/Empty-or-reply pair; sender errors propagate to Handle. An
-// unknown body subtype is marked InvalidArgument by the handler, but the reply
-// preserves that subtype: sender's body-codec lookup then fails with
-// Unimplemented before writing a response. A body that fails to decode is a
-// plain handler error and becomes codes.Unknown on the wire.
-func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver, codec Codec) error {
-	p, err := recv.Recv()
+// Codec is the request-header decoder installed by ServerOptions.Handle,
+// currently always the built-in defaultCodec. Body lookup occurs in desc.Handle
+// through the registry. Success and handler failure are returned as response
+// options and sent as a header/Empty-or-reply pair; sender errors propagate to
+// ServerOptions.Handle. An unknown body subtype is marked InvalidArgument by the
+// handler, but the reply preserves that subtype: sender's body-codec lookup then
+// fails with Unimplemented before writing a response. A body that fails to decode
+// is a plain handler error and becomes codes.Unknown on the wire.
+func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver) error {
+	h, err := recv.Recv()
 	if err != nil {
 		return err
 	}
-	defer p.Free()
+	defer h.Free()
+	b, err := recv.Recv()
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	return interceptor.Handle(ctx, h, b)
+}
+
+// Handle decodes an already received header and dispatches its body by service
+// and method. The buffers are borrowed: interceptor retains ownership and frees
+// them after Handle returns.
+func (interceptor *interceptor) Handle(ctx context.Context, h, b Buffer) error {
 	var opts api.CallOptions
-	if err := codec.Unmarshal(p, &opts); err != nil {
+	if err := interceptor.Unmarshal(h, &opts); err != nil {
 		return err
 	}
 	s := sender{
@@ -201,7 +214,7 @@ func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver, co
 		if interceptor.desc[i].name != n {
 			continue
 		}
-		reply, info, err := interceptor.desc[i].unary(ctx, recv, &opts)
+		reply, info, err := interceptor.desc[i].Handle(ctx, b, &opts)
 		if err != nil {
 			return err
 		}
@@ -210,7 +223,7 @@ func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver, co
 	// Unknown services still need the connection's codec registry so their body
 	// can be consumed and the Unimplemented response encoded.
 	sd := desc{Options: interceptor.Options}
-	reply, info, err := sd.unary(ctx, recv, &opts)
+	reply, info, err := sd.Handle(ctx, b, &opts)
 	if err != nil {
 		return err
 	}
@@ -230,16 +243,14 @@ type desc struct {
 	streamInt grpc.StreamServerInterceptor
 }
 
-func (sd desc) unary(ctx context.Context, recv Recver, opts *api.CallOptions) (any, CallOption, error) {
+// Handle executes the first unary method whose bare name matches opts. The body
+// is borrowed and is not freed here. Handler failures become an Empty reply plus
+// response status options; only unexpected processing failures return a Go error.
+func (sd desc) Handle(ctx context.Context, b Buffer, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this
 	// request does not name yet: zero is codes.OK.
-	b, err := recv.Recv()
-	if err != nil {
-		return nil, nil, err
-	}
-	defer b.Free()
 	encodingName := cmp.Or(opts.EncodingName, encoding.Name)
 	info := &CallOptions{
 		Code:           uint32(codes.OK),

@@ -11,22 +11,23 @@ import (
 )
 
 // CallOptions is the concrete CallOption: each non-zero field overrides its
-// counterpart in the header, except StreamID — the header keeps the id it
-// already carries and only takes the option's when its own is zero, so a caller
-// cannot move a frame onto another stream. Metadatas accumulates instead of
-// overriding.
+// counterpart in the header, except FullMethodName and StreamID — the header
+// keeps values it already carries and only takes the option's when its own is
+// empty. RoundTrip's explicit method argument and the transport-allocated id
+// therefore cannot be replaced by later options. Metadatas accumulates instead
+// of overriding.
 type CallOptions api.CallOptions
 
 // apply merges c into opts field by field: a non-zero field in c replaces what
-// an earlier option put there, and a zero one leaves it alone. StreamID runs
-// the other way: opts keeps the id it already carries and c only fills it while
-// opts has none, so a header the transport built keeps its own stream. apply
-// never fills in a default, so "this header named no timeout" survives to the
-// call site: Invoke and RoundTrip fold the context deadline in, and
-// desc.unary falls back to WithServerTimeout.
+// an earlier option put there, and a zero one leaves it alone. FullMethodName
+// and StreamID run the other way: opts keeps either value it already carries,
+// so a method supplied directly to RoundTrip and a transport-allocated stream
+// id remain authoritative. apply never fills in a default, so "this header
+// named no timeout" survives to the call site: Invoke and RoundTrip fold the
+// context deadline in, and desc.unary falls back to WithServerTimeout.
 func (c *CallOptions) apply(opts *api.CallOptions) {
 	opts.Timeout = cmp.Or(c.Timeout, opts.Timeout)
-	opts.FullMethodName = cmp.Or(c.FullMethodName, opts.FullMethodName)
+	opts.FullMethodName = cmp.Or(opts.FullMethodName, c.FullMethodName)
 	opts.Service = cmp.Or(c.Service, opts.Service)
 	opts.Code = cmp.Or(c.Code, opts.Code)
 	opts.Desc = cmp.Or(c.Desc, opts.Desc)
@@ -37,10 +38,10 @@ func (c *CallOptions) apply(opts *api.CallOptions) {
 
 // MergeCallOptions merges opts into dest in the order given, using the same
 // rules (*CallOptions).apply follows for a single option: a non-zero field
-// overrides what an earlier one put there, Metadatas accumulate, and StreamID
-// only fills an empty slot. It substitutes no default, so the header still
-// shows that a call named no timeout or encoding, and the call site folds in
-// its own deadline.
+// overrides what an earlier one put there, Metadatas accumulate, and
+// FullMethodName and StreamID only fill empty slots. It substitutes no default,
+// so the header still shows that a call named no timeout or encoding, and the
+// call site folds in its own deadline.
 func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	for _, o := range opts {
 		o.apply(dest)

@@ -324,7 +324,7 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 		return err
 	}
 	defer b.Free()
-	result, err := c.RoundTrip(ctx, b.ReadOnlyData(), &CallOptions{FullMethodName: method})
+	result, err := c.RoundTrip(ctx, method, b.ReadOnlyData())
 	if err != nil {
 		return err
 	}
@@ -354,7 +354,7 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // A registry with no entry under encoding.Name is reported before the call is
 // allocated, so a transport that never registered its built-in codec fails the
 // call instead of writing a header nothing can decode.
-func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
+func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
 	codec, err := c.GetCodec(encoding.Name)
 	if err != nil {
 		return nil, err
@@ -368,7 +368,7 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 	defer func() { _ = s.CloseSend() }()
 	// RoundTrip supplies the built-in content-subtype by default so the peer can
 	// resolve both the request and response body codecs.
-	in := api.CallOptions{}
+	in := api.CallOptions{FullMethodName: method}
 	s.apply(&in)
 	h, err := codec.Marshal(&in)
 	if err != nil {

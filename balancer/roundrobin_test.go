@@ -23,7 +23,7 @@ type fakeRT struct {
 }
 
 // RoundTrip implements transport.RoundTripper.
-func (f *fakeRT) RoundTrip(context.Context, []byte, ...transport.CallOption) (transport.Buffer, error) {
+func (f *fakeRT) RoundTrip(context.Context, string, []byte, ...transport.CallOption) (transport.Buffer, error) {
 	return nil, nil
 }
 

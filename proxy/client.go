@@ -10,7 +10,6 @@ import (
 	"slices"
 
 	"github.com/vimcoders/grpcx"
-	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc"
 )
@@ -36,12 +35,11 @@ type desc struct {
 
 // Client is the router: it holds every route and matches a call against them in
 // registration order. Invoke, NewStream, RoundTrip and Close are defined here,
-// so they never reach the embedded grpcx.ClientConnInterface, which is left nil.
-// The zero value is usable: RegisterService adds routes to it, and calls made
-// before registration return Unimplemented rather than reaching that nil field.
+// so a zero-value Client never delegates to a nil embedded connection. The zero
+// value is usable: RegisterService adds routes to it, and calls made before
+// registration return Unimplemented.
 type Client struct {
 	desc []desc
-	grpcx.ClientConnInterface
 }
 
 // RegisterService dials endpoint and records sd as the route served over that
@@ -68,17 +66,15 @@ func (c *Client) RegisterService(endpoint string, sd *grpc.ServiceDesc, opts ...
 	return nil
 }
 
-// RoundTrip first matches both the service and method extracted from
-// FullMethodName. If that pass misses, it matches only the final path segment,
-// even when the input contained an unknown service; the forwarded options then
-// append a canonical "/matched-service/method" name. Ambiguous bare or unknown-
-// service calls resolve by registration order. Empty and unknown methods return
-// Unimplemented.
-func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
-	var opt api.CallOptions
-	grpcx.MergeCallOptions(&opt, opts...)
-	_, m := path.Split(opt.FullMethodName)
-	_, n := path.Split(path.Dir(opt.FullMethodName))
+// RoundTrip first matches both the service and method extracted from method. If
+// that pass misses, it matches only the final path segment, even when the input
+// contained an unknown service; the forwarded method argument is then rewritten
+// to the canonical "/matched-service/method" path while opts pass through
+// unchanged. Ambiguous bare or unknown-service calls resolve by registration
+// order. Empty and unknown methods return Unimplemented.
+func (c *Client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
+	_, m := path.Split(method)
+	_, n := path.Split(path.Dir(method))
 	for _, v := range c.desc {
 		if v.name != n {
 			continue
@@ -86,18 +82,13 @@ func (c *Client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 		if ok := slices.Contains(v.methods, m); !ok {
 			continue
 		}
-		return v.cc.RoundTrip(ctx, b, &grpcx.CallOptions{
-			FullMethodName: opt.FullMethodName,
-		})
+		return v.cc.RoundTrip(ctx, method, b, opts...)
 	}
 	for _, v := range c.desc {
 		if ok := slices.Contains(v.methods, m); !ok {
 			continue
 		}
-		mn := path.Join("/", v.name, m)
-		return v.cc.RoundTrip(ctx, b, &grpcx.CallOptions{
-			FullMethodName: mn,
-		})
+		return v.cc.RoundTrip(ctx, path.Join("/", v.name, m), b, opts...)
 	}
 	return nil, status.Unimplemented.Err()
 }

@@ -22,7 +22,7 @@ type ServerOption func(c *ServerOptions)
 
 // ServerOptions holds registered services, unary and reserved stream
 // interceptors, and transport Options. Services are dispatched in registration
-// order. DefaultOptions installs the built-in proto codec first and custom
+// order. DefaultServerOptions installs the built-in proto codec first and custom
 // codecs append after it; first-match lookup therefore keeps encoding.Name on
 // the built-in entry while making other content-subtypes available.
 //

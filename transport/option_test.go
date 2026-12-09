@@ -12,7 +12,7 @@ import (
 func TestCallOptionsMergeRules(t *testing.T) {
 	header := &api.CallOptions{StreamID: 7, FullMethodName: "/old", Timeout: 12, Metadatas: []string{"first", "1"}, EncodingName: "old"}
 	(&CallOptions{StreamID: 9, FullMethodName: "/new", Metadatas: []string{"second", "2"}, EncodingName: "new"}).apply(header)
-	if header.StreamID != 7 || header.FullMethodName != "/new" || header.Timeout != 12 || header.EncodingName != "new" {
+	if header.StreamID != 7 || header.FullMethodName != "/old" || header.Timeout != 12 || header.EncodingName != "new" {
 		t.Errorf("merged header = %+v", header)
 	}
 	if len(header.Metadatas) != 4 || header.Metadatas[2] != "second" {
@@ -20,7 +20,7 @@ func TestCallOptionsMergeRules(t *testing.T) {
 	}
 
 	got := mergedCallOptions(&CallOptions{FullMethodName: "/first", Timeout: 20}, &CallOptions{FullMethodName: "/second"})
-	if got.FullMethodName != "/second" || got.Timeout != 20 {
+	if got.FullMethodName != "/first" || got.Timeout != 20 {
 		t.Errorf("ordered merge = %+v", got)
 	}
 }

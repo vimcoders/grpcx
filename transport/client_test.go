@@ -138,7 +138,7 @@ func TestClientRoundTripForwardsMethodAndReturnsReply(t *testing.T) {
 		responsePayload = testMessageBuffer(t, &api.EchoResponse{Message: "pong"})
 		s.c <- &reply{Buffer: responsePayload, CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.OK)})}
 	}
-	response, err := c.RoundTrip(context.Background(), []byte("request"), &CallOptions{FullMethodName: api.EchoService_Echo_FullMethodName})
+	response, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, []byte("request"))
 	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestClientRoundTripReturnsPeerStatus(t *testing.T) {
 		s := c.getStream(1).(*clientStream)
 		s.c <- &reply{Buffer: payload, CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.ResourceExhausted), Desc: "busy"})}
 	}
-	response, err := c.RoundTrip(context.Background(), nil)
+	response, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, nil)
 	if response != nil || status.Code(err) != codes.ResourceExhausted || payload.freed != 1 {
 		t.Errorf("response/error/frees = %v/%v/%d", response, err, payload.freed)
 	}

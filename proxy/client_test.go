@@ -46,11 +46,9 @@ func (f *fakeConn) NewStream(_ context.Context, _ *grpc.StreamDesc, method strin
 }
 
 // RoundTrip implements grpcx.ClientConnInterface.
-func (f *fakeConn) RoundTrip(_ context.Context, _ []byte, opts ...grpcx.CallOption) (grpcx.Buffer, error) {
+func (f *fakeConn) RoundTrip(_ context.Context, method string, _ []byte, _ ...grpcx.CallOption) (grpcx.Buffer, error) {
 	f.rtCalls++
-	header := &api.CallOptions{}
-	grpcx.MergeCallOptions(header, opts...)
-	f.roundTripMethods = append(f.roundTripMethods, header.FullMethodName)
+	f.roundTripMethods = append(f.roundTripMethods, method)
 	return nil, f.err
 }
 
@@ -89,11 +87,10 @@ func twoRoutes() (*Client, *fakeConn, *fakeConn) {
 }
 
 // TestRoundTripRoutesByMethodName covers the framed path: the route owning the
-// service and method named on the wire is the one that sends it.
+// explicit service and method is the one that sends it.
 func TestRoundTripRoutesByMethodName(t *testing.T) {
 	c, a, b := twoRoutes()
-	opt := &grpcx.CallOptions{FullMethodName: "/api.PingService/Ping"}
-	if _, err := c.RoundTrip(context.Background(), []byte("x"), opt); err != nil {
+	if _, err := c.RoundTrip(context.Background(), "/api.PingService/Ping", []byte("x")); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
 	if b.rtCalls != 1 || a.rtCalls != 0 {
@@ -108,8 +105,7 @@ func TestRoundTripSkipsRoutesWithoutTheMethod(t *testing.T) {
 	c := &Client{desc: []desc{
 		route(service("api.EchoService", "Other"), a),
 	}}
-	opt := &grpcx.CallOptions{FullMethodName: "/api.EchoService/Echo"}
-	_, err := c.RoundTrip(context.Background(), []byte("x"), opt)
+	_, err := c.RoundTrip(context.Background(), "/api.EchoService/Echo", []byte("x"))
 	if got := status.Code(err); got != codes.Unimplemented {
 		t.Errorf("code = %v, want Unimplemented", got)
 	}
@@ -118,11 +114,11 @@ func TestRoundTripSkipsRoutesWithoutTheMethod(t *testing.T) {
 	}
 }
 
-// TestRoundTripWithNoOptionsIsUnimplemented covers a call that names no method:
+// TestRoundTripWithNoMethodIsUnimplemented covers a call that names no method:
 // nothing matches, so the router reports Unimplemented.
-func TestRoundTripWithNoOptionsIsUnimplemented(t *testing.T) {
+func TestRoundTripWithNoMethodIsUnimplemented(t *testing.T) {
 	c, _, _ := twoRoutes()
-	if _, err := c.RoundTrip(context.Background(), nil); status.Code(err) != codes.Unimplemented {
+	if _, err := c.RoundTrip(context.Background(), "", nil); status.Code(err) != codes.Unimplemented {
 		t.Errorf("err = %v, want Unimplemented", err)
 	}
 }
@@ -133,8 +129,7 @@ func TestRoundTripPropagatesTheRouteError(t *testing.T) {
 	boom := status.Unavailable.Err()
 	a := &fakeConn{err: boom}
 	c := &Client{desc: []desc{route(service("api.EchoService", "Echo"), a)}}
-	opt := &grpcx.CallOptions{FullMethodName: "/api.EchoService/Echo"}
-	if _, err := c.RoundTrip(context.Background(), nil, opt); status.Code(err) != codes.Unavailable {
+	if _, err := c.RoundTrip(context.Background(), "/api.EchoService/Echo", nil); status.Code(err) != codes.Unavailable {
 		t.Errorf("code = %v, want Unavailable", status.Code(err))
 	}
 }
@@ -143,8 +138,7 @@ func TestRoundTripPropagatesTheRouteError(t *testing.T) {
 // names only the method still reaches the route that declares it.
 func TestRoundTripFallsBackToABareMethodName(t *testing.T) {
 	c, a, b := twoRoutes()
-	opt := &grpcx.CallOptions{FullMethodName: "Ping"}
-	if _, err := c.RoundTrip(context.Background(), []byte("x"), opt); err != nil {
+	if _, err := c.RoundTrip(context.Background(), "Ping", []byte("x")); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
 	if b.rtCalls != 1 || a.rtCalls != 0 {
@@ -164,8 +158,7 @@ func TestRoundTripBareNameResolvesByRegistrationOrder(t *testing.T) {
 		route(service("api.EchoService", "Echo"), first),
 		route(service("api.PingService", "Echo"), second),
 	}}
-	opt := &grpcx.CallOptions{FullMethodName: "Echo"}
-	if _, err := c.RoundTrip(context.Background(), nil, opt); err != nil {
+	if _, err := c.RoundTrip(context.Background(), "Echo", nil); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
 	if first.rtCalls != 1 || second.rtCalls != 0 {
@@ -175,11 +168,10 @@ func TestRoundTripBareNameResolvesByRegistrationOrder(t *testing.T) {
 
 // TestRoundTripUnknownServiceFallsBackToMethod covers the second matching pass:
 // it uses the final path segment even when the caller supplied a service, then
-// rewrites the forwarded header to the selected route's canonical path.
+// rewrites the forwarded method to the selected route's canonical path.
 func TestRoundTripUnknownServiceFallsBackToMethod(t *testing.T) {
 	c, a, b := twoRoutes()
-	opt := &grpcx.CallOptions{FullMethodName: "/api.UnknownService/Ping"}
-	if _, err := c.RoundTrip(context.Background(), nil, opt); err != nil {
+	if _, err := c.RoundTrip(context.Background(), "/api.UnknownService/Ping", nil); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
 	if a.rtCalls != 0 || b.rtCalls != 1 || b.roundTripMethods[0] != "/api.PingService/Ping" {
@@ -256,7 +248,7 @@ func TestZeroValueRouterIsUsable(t *testing.T) {
 	if err := c.Invoke(context.Background(), "/x/Y", nil, nil); status.Code(err) != codes.Unimplemented {
 		t.Errorf("Invoke err = %v, want Unimplemented", err)
 	}
-	if _, err := c.RoundTrip(context.Background(), nil); status.Code(err) != codes.Unimplemented {
+	if _, err := c.RoundTrip(context.Background(), "", nil); status.Code(err) != codes.Unimplemented {
 		t.Errorf("RoundTrip err = %v, want Unimplemented", err)
 	}
 	if err := c.Close(); err != nil {

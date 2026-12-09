@@ -2,7 +2,6 @@ package grpcx
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/vimcoders/grpcx/balancer"
@@ -26,22 +25,18 @@ type CallOptions = transport.CallOptions
 // right to free it.
 type Buffer = transport.Buffer
 
+// ClientConnInterface is the client-side connection: unary and framed calls
+// plus Close.
+type ClientConnInterface = transport.RoundTripper
+
 // MergeCallOptions merges opts into dest in the order given, so a framed call
 // can build its header from the same CallOption values a unary call takes. The
 // merge is the transport's: each non-zero field of an option overrides what an
-// earlier one put there, Metadatas accumulate, and StreamID only fills an empty
-// slot, so a header that already carries an id keeps it. dest is filled as
-// given: no default timeout or encoding is substituted here.
+// earlier one put there, Metadatas accumulate, and FullMethodName and StreamID
+// only fill empty slots, so a header that already carries either value keeps it.
+// dest is filled as given: no default timeout or encoding is substituted here.
 func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 	transport.MergeCallOptions(dest, opts...)
-}
-
-// ClientConnInterface is the client-side connection: unary and framed calls
-// plus Close.
-type ClientConnInterface interface {
-	grpc.ClientConnInterface
-	RoundTrip(context.Context, []byte, ...CallOption) (Buffer, error)
-	io.Closer
 }
 
 // Option configures a client before it dials.
@@ -124,11 +119,11 @@ func Dial(endpoint string, opts ...Option) (ClientConnInterface, error) {
 
 // Invoke performs one unary call through the unary client interceptor.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, opts ...grpc.CallOption) error {
-	rt, err := c.Pick(ctx, balancer.PickInfo{})
+	cc, err := c.Pick(ctx, balancer.PickInfo{})
 	if err != nil {
 		return err
 	}
-	if err := c.unaryInt(ctx, method, req, reply, rt, opts...); err != nil {
+	if err := c.unaryInt(ctx, method, req, reply, cc, opts...); err != nil {
 		return err
 	}
 	return nil
@@ -140,12 +135,12 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // so every endpoint is equally eligible, and the method only travels as frame
 // content. The reply comes back as the bytes the backend wrote; how to
 // interpret them is the caller's business.
-func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (Buffer, error) {
-	rt, err := c.Pick(ctx, balancer.PickInfo{})
+func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
+	cc, err := c.Pick(ctx, balancer.PickInfo{})
 	if err != nil {
 		return nil, err
 	}
-	return rt.RoundTrip(ctx, b, opts...)
+	return cc.RoundTrip(ctx, method, b, opts...)
 }
 
 // NewStream picks a backend and delegates stream creation to it. There is no
@@ -153,11 +148,11 @@ func (c *client) RoundTrip(ctx context.Context, b []byte, opts ...CallOption) (B
 // transport unchanged. The transport decides which descriptor shapes it
 // supports and reports codes.Unimplemented for the ones it does not.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	rt, err := c.Pick(ctx, balancer.PickInfo{})
+	cc, err := c.Pick(ctx, balancer.PickInfo{})
 	if err != nil {
 		return nil, err
 	}
-	return rt.NewStream(ctx, desc, method, opts...)
+	return cc.NewStream(ctx, desc, method, opts...)
 }
 
 // Close closes the picker, which cancels the balancer's context. The keepalive

@@ -28,19 +28,18 @@ func (b *testBuffer) ReadOnlyData() []byte { return b.data }
 // fakeRoundTripper stands in for a dialed transport: every method the client can
 // reach is a hook, so a test decides what the call sees.
 type fakeRoundTripper struct {
-	roundTrip func(context.Context, []byte, ...transport.CallOption) (transport.Buffer, error)
+	roundTrip func(context.Context, string, []byte, ...transport.CallOption) (transport.Buffer, error)
 	invoke    func(context.Context, string, any, any, ...grpc.CallOption) error
 	newStream func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error)
-	ping      func(context.Context) error
 	closed    bool
 }
 
 // RoundTrip runs the hook.
-func (f *fakeRoundTripper) RoundTrip(ctx context.Context, b []byte, opts ...transport.CallOption) (transport.Buffer, error) {
+func (f *fakeRoundTripper) RoundTrip(ctx context.Context, method string, b []byte, opts ...transport.CallOption) (transport.Buffer, error) {
 	if f.roundTrip == nil {
 		return nil, status.Unimplemented.Err()
 	}
-	return f.roundTrip(ctx, b, opts...)
+	return f.roundTrip(ctx, method, b, opts...)
 }
 
 // Invoke runs the hook.
@@ -57,14 +56,6 @@ func (f *fakeRoundTripper) NewStream(ctx context.Context, desc *grpc.StreamDesc,
 		return nil, status.Unimplemented.Err()
 	}
 	return f.newStream(ctx, desc, method, opts...)
-}
-
-// Ping runs the hook.
-func (f *fakeRoundTripper) Ping(ctx context.Context) error {
-	if f.ping == nil {
-		return nil
-	}
-	return f.ping(ctx)
 }
 
 // Close records the call.
@@ -107,8 +98,8 @@ var passThrough UnaryClientInterceptor = func(ctx context.Context, method string
 }
 
 // TestMergeCallOptionsFollowsTheOrder covers the re-export: it is the transport
-// merge, so the later option wins a field and a zero leaves the earlier value
-// alone.
+// merge, so a later non-zero ordinary field wins while FullMethodName keeps its
+// first non-zero value.
 func TestMergeCallOptionsFollowsTheOrder(t *testing.T) {
 	opt := api.CallOptions{}
 	MergeCallOptions(&opt,
@@ -116,8 +107,8 @@ func TestMergeCallOptionsFollowsTheOrder(t *testing.T) {
 		&CallOptions{FullMethodName: "/second"},
 	)
 
-	if got := opt.FullMethodName; got != "/second" {
-		t.Errorf("FullMethodName = %q, want /second", got)
+	if got := opt.FullMethodName; got != "/first" {
+		t.Errorf("FullMethodName = %q, want /first", got)
 	}
 	if got := opt.Timeout; got != 3 {
 		t.Errorf("Timeout = %d, want the earlier 3", got)
@@ -243,19 +234,15 @@ func TestRoundTripHandsTheFrameToThePicker(t *testing.T) {
 	var sawBody []byte
 	var sawMethod string
 	rt := &fakeRoundTripper{
-		roundTrip: func(_ context.Context, b []byte, opts ...transport.CallOption) (transport.Buffer, error) {
+		roundTrip: func(_ context.Context, method string, b []byte, opts ...transport.CallOption) (transport.Buffer, error) {
 			sawBody = append([]byte(nil), b...)
-			out := api.CallOptions{}
-			for _, o := range opts {
-				transport.MergeCallOptions(&out, o)
-			}
-			sawMethod = out.FullMethodName
+			sawMethod = method
 			return &testBuffer{data: []byte("reply")}, nil
 		},
 	}
 	c := &client{Picker: &fakePicker{rt: rt}}
 
-	b, err := c.RoundTrip(context.Background(), []byte("body"), &CallOptions{FullMethodName: "/m"})
+	b, err := c.RoundTrip(context.Background(), "/m", []byte("body"), &CallOptions{FullMethodName: "/option"})
 	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
@@ -276,7 +263,7 @@ func TestRoundTripHandsTheFrameToThePicker(t *testing.T) {
 func TestRoundTripReportsAPickFailure(t *testing.T) {
 	c := &client{Picker: &fakePicker{err: status.Unavailable.Err()}}
 
-	b, err := c.RoundTrip(context.Background(), []byte("body"))
+	b, err := c.RoundTrip(context.Background(), "/m", []byte("body"))
 	if err == nil {
 		t.Fatal("RoundTrip succeeded without a transport")
 	}
@@ -285,10 +272,9 @@ func TestRoundTripReportsAPickFailure(t *testing.T) {
 	}
 }
 
-// TestNewStreamRejectsEveryStream covers the interface promise: grpcx carries
-// unary calls only, so a stream request is refused before a descriptor or a
-// method is looked at.
-func TestNewStreamRejectsEveryStream(t *testing.T) {
+// TestNewStreamPropagatesTransportRejection verifies that a picked transport's
+// descriptor rejection is returned unchanged to the caller.
+func TestNewStreamPropagatesTransportRejection(t *testing.T) {
 	c := &client{Picker: &fakePicker{rt: &fakeRoundTripper{}}}
 
 	_, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/m")

@@ -62,7 +62,7 @@ type RoundTripper interface {
 	//
 	// The frames are written before RoundTrip returns, so the caller may reuse
 	// p as soon as RoundTrip has returned, whichever way the call ended.
-	RoundTrip(context.Context, []byte, ...CallOption) (Buffer, error)
+	RoundTrip(context.Context, string, []byte, ...CallOption) (Buffer, error)
 	grpc.ClientConnInterface
 	io.Closer
 }

@@ -6,8 +6,6 @@ import (
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
-	"github.com/vimcoders/grpcx/status"
-	"google.golang.org/grpc/codes"
 )
 
 // CallOptions is the concrete CallOption: each non-zero field overrides its
@@ -119,7 +117,7 @@ func WithWriteTimeout(d time.Duration) Option {
 // built-in codec rather than replacing it.
 func WithCodec(c encoding.Codec) Option {
 	return func(t *Options) {
-		t.RegisterCodec(c)
+		t.RegisterCodec(&emptyCodec{Codec: c})
 	}
 }
 
@@ -127,12 +125,11 @@ func WithCodec(c encoding.Codec) Option {
 // DefaultOptions installs the built-in proto codec first; RegisterCodec appends
 // custom entries, and GetCodec returns the first exact content-subtype match.
 type Options struct {
-	maxStreams       uint32
-	timeout          time.Duration
-	readTimeout      time.Duration
-	writeTimeout     time.Duration
-	keepalive        time.Duration
-	registeredCodecs []Codec
+	maxStreams   uint32
+	timeout      time.Duration
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	keepalive    time.Duration
 }
 
 // Keepalive returns the period at which an idle connection is pinged. It is
@@ -148,27 +145,12 @@ func (o *Options) Timeout() time.Duration {
 	return o.timeout
 }
 
-// RegisterCodec appends codec to the registry, wrapped so every value it
-// encodes stays off the frame pool. The entry is keyed by codec.Name(), which
-// is what a request header carries as its content-subtype; entries registered
-// under the same name are not deduplicated, and GetCodec returns the first
-// match.
-func (o *Options) RegisterCodec(codec encoding.Codec) {
-	o.registeredCodecs = append(o.registeredCodecs, &emptyCodec{codec})
+func (o *Options) RegisterCodec(c Codec) {
+	RegisterCodec(c)
 }
 
-// GetCodec resolves contentSubtype to the first registered entry that advertises
-// it, compared as given: a lookup is case-sensitive even though the process-wide
-// registry lowercases names on insert. A miss reports Unimplemented rather than
-// substituting another codec, so a header naming a subtype this side does not
-// have fails instead of silently decoding with the wrong wire format.
-func (o *Options) GetCodec(contentSubtype string) (Codec, error) {
-	for _, v := range o.registeredCodecs {
-		if v.Name() == contentSubtype {
-			return v, nil
-		}
-	}
-	return nil, status.Error(codes.Unimplemented, contentSubtype)
+func (o *Options) GetCodec(contentSubtype string) Codec {
+	return GetCodec(contentSubtype)
 }
 
 // DefaultOptions returns the transport configuration with every field set to
@@ -181,7 +163,6 @@ func DefaultOptions() Options {
 		writeTimeout: defaultWriteTimeout,
 		keepalive:    defaultKeepalive,
 	}
-	opt.registeredCodecs = append(opt.registeredCodecs, &defaultCodec{})
 	return opt
 }
 
@@ -217,19 +198,12 @@ func (s sender) send(m any, opts ...CallOption) error {
 	for _, v := range opts {
 		v.apply(&opt)
 	}
-	hcodec, err := s.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
-	codec, err := s.GetCodec(opt.EncodingName)
-	if err != nil {
-		return err
-	}
-	h, err := hcodec.Marshal(&opt)
+	h, err := Marshal(&opt)
 	if err != nil {
 		return err
 	}
 	defer h.Free()
+	codec := s.GetCodec(opt.EncodingName)
 	b, err := codec.Marshal(m)
 	if err != nil {
 		return err

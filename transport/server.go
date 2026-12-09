@@ -129,7 +129,6 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 		Sender:  ch,
 		Options: so.Options,
 		desc:    so.desc,
-		Codec:   &defaultCodec{},
 	}
 	for {
 		select {
@@ -166,7 +165,6 @@ type interceptor struct {
 	Options
 	Sender
 	desc []desc
-	Codec
 	// streams map[uint32]AwakeCloser
 }
 
@@ -202,7 +200,7 @@ func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver) er
 // them after Handle returns.
 func (interceptor *interceptor) Handle(ctx context.Context, h, b Buffer) error {
 	var opts api.CallOptions
-	if err := interceptor.Unmarshal(h, &opts); err != nil {
+	if err := Unmarshal(h, &opts); err != nil {
 		return err
 	}
 	s := sender{
@@ -269,17 +267,15 @@ func (sd desc) Handle(ctx context.Context, b Buffer, opts *api.CallOptions) (any
 	// encodingName already replaces an empty subtype with encoding.Name. A miss
 	// becomes InvalidArgument in the reply options and the payload is freed. The
 	// dispatcher still cannot send that reply with the same unknown subtype.
-	codec, err := sd.GetCodec(encodingName)
-	if err != nil {
-		info.Code, info.Desc = uint32(codes.InvalidArgument), err.Error()
-		return &api.Empty{}, info, nil
-	}
 	_, method := path.Split(opts.FullMethodName)
 	for _, v := range sd.methods {
 		if v.MethodName != method {
 			continue
 		}
-		dec := func(in any) error { return codec.Unmarshal(b, in) }
+		dec := func(in any) error {
+			codec := GetCodec(encodingName)
+			return codec.Unmarshal(b, in)
+		}
 		reply, err := v.Handler(sd.srv, timeoutCtx, dec, sd.unaryInt)
 		if err != nil {
 			info.Code, info.Desc = uint32(status.Code(err)), status.Convert(err).Message()

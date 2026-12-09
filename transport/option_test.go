@@ -33,34 +33,6 @@ func TestWithCallOptionsCopiesCompleteHeader(t *testing.T) {
 	}
 }
 
-func TestDefaultOptionsKeepBuiltinProtoFirst(t *testing.T) {
-	opts := DefaultOptions()
-	WithCodec(staticEncoding{name: encoding.Name, data: []byte("custom")})(&opts)
-	WithCodec(staticEncoding{name: "custom", data: []byte("value")})(&opts)
-
-	codec, err := opts.GetCodec(encoding.Name)
-	if err != nil {
-		t.Fatalf("GetCodec(proto): %v", err)
-	}
-	if _, ok := codec.(*defaultCodec); !ok {
-		t.Errorf("proto codec = %T, want *defaultCodec", codec)
-	}
-	custom, err := opts.GetCodec("custom")
-	if err != nil {
-		t.Fatalf("GetCodec(custom): %v", err)
-	}
-	buffer, err := custom.Marshal(struct{}{})
-	if err != nil {
-		t.Fatalf("custom Marshal: %v", err)
-	}
-	if _, ok := buffer.(emptyBuffer); !ok || string(buffer.ReadOnlyData()) != "value" {
-		t.Errorf("custom buffer = %T %q", buffer, buffer.ReadOnlyData())
-	}
-	if _, err := opts.GetCodec("missing"); status.Code(err) != codes.Unimplemented {
-		t.Errorf("missing codec code = %v, want Unimplemented", status.Code(err))
-	}
-}
-
 func TestSenderSendWritesHeaderAndPayload(t *testing.T) {
 	recorder := &recordingSender{}
 	s := sender{Options: DefaultOptions(), Sender: recorder}

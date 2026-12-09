@@ -39,8 +39,7 @@ func (c *defaultCodec) Name() string {
 // discarded and the pooled buffer is returned with its original length. Every
 // other type is refused with Unimplemented.
 func (c defaultCodec) Marshal(v any) (Buffer, error) {
-	switch vv := v.(type) {
-	case proto.Message:
+	if vv, ok := v.(proto.Message); ok {
 		n := proto.Size(vv)
 		p := getmbuf(n)
 		marshalOptions := proto.MarshalOptions{UseCachedSize: true}
@@ -49,9 +48,8 @@ func (c defaultCodec) Marshal(v any) (Buffer, error) {
 			return nil, err
 		}
 		return p, nil
-	default:
-		return nil, status.Unimplemented.Err()
 	}
+	return nil, status.Unimplemented.Err()
 }
 
 // Unmarshal implements Codec symmetrically with Marshal: a proto.Message is
@@ -121,6 +119,28 @@ func RegisterCodec(codec Codec) {
 // registered for the content-subtype. The lookup is exact: the map holds
 // lowercased keys, so the content-subtype is expected to be lowercase.
 func GetCodec(contentSubtype string) Codec {
-	c, _ := registeredCodecs[contentSubtype]
-	return c
+	if c, ok := registeredCodecs[contentSubtype]; ok {
+		return c
+	}
+	return dftCodec
+}
+
+var dftCodec = &defaultCodec{}
+
+// Marshal encodes msg through the built-in codec: protobuf for a proto.Message,
+// Unimplemented for anything else. The transport does not route the call header
+// through it — the header is marshalled by the client and server Codecs — so this
+// stays the entry point for a caller that wants that encoding explicitly.
+func Marshal(v any) (Buffer, error) {
+	codec := GetCodec(encoding.Name)
+	return codec.Marshal(v)
+}
+
+// Unmarshal decodes p into msg with the built-in codec. It is a standalone
+// helper for callers that explicitly want protobuf decoding. Transport client
+// headers instead use the registry codec passed to decodeCallOptions; server
+// request headers always use transport's built-in defaultCodec.
+func Unmarshal(b Buffer, v any) error {
+	codec := GetCodec(encoding.Name)
+	return codec.Unmarshal(b, v)
 }

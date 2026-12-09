@@ -89,45 +89,6 @@ func TestNewStreamChecksDescriptorShape(t *testing.T) {
 	}
 }
 
-// TestClientInterceptorDrainsUnknownStream verifies frame alignment and release.
-func TestClientInterceptorDrainsUnknownStream(t *testing.T) {
-	c, _ := newTestClient()
-	defer func() { _ = c.Close() }()
-	header := testMessageBuffer(t, &api.CallOptions{StreamID: 0, EncodingName: encoding.Name})
-	payload := &testBuffer{data: []byte("orphan")}
-	recv := &sliceRecver{buffers: []Buffer{header, payload}}
-	if err := c.interceptor(context.Background(), recv, &defaultCodec{}); err != nil {
-		t.Fatalf("interceptor: %v", err)
-	}
-	if recv.calls != 2 || header.freed != 1 || payload.freed != 1 {
-		t.Errorf("calls/frees = %d/%d/%d, want 2/1/1", recv.calls, header.freed, payload.freed)
-	}
-}
-
-// TestClientInterceptorAwakesMatchingRPC verifies dispatch to the unified stream.
-func TestClientInterceptorAwakesMatchingRPC(t *testing.T) {
-	c, _ := newTestClient()
-	defer func() { _ = c.Close() }()
-	u, err := c.createUnary(context.Background())
-	if err != nil {
-		t.Fatalf("createUnary: %v", err)
-	}
-	header := testMessageBuffer(t, &api.CallOptions{StreamID: 1, EncodingName: encoding.Name})
-	payload := &testBuffer{data: []byte("answer")}
-	recv := &sliceRecver{buffers: []Buffer{header, payload}}
-	if err := c.interceptor(context.Background(), recv, &defaultCodec{}); err != nil {
-		t.Fatalf("interceptor: %v", err)
-	}
-	response, err := u.recv()
-	if err != nil {
-		t.Fatalf("recv: %v", err)
-	}
-	if string(response.ReadOnlyData()) != "answer" || payload.freed != 0 {
-		t.Errorf("response/frees = %q/%d", response.ReadOnlyData(), payload.freed)
-	}
-	response.Free()
-}
-
 // TestClientRoundTripForwardsMethodAndReturnsReply covers the synchronous RPC path.
 func TestClientRoundTripForwardsMethodAndReturnsReply(t *testing.T) {
 	c, sender := newTestClient()

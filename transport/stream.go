@@ -42,7 +42,6 @@ type clientStream struct {
 	Options
 	sync.Once
 	CallOption
-	imetadatas   []string
 	c            chan *reply
 	deleteStream func(id uint32)
 	ctx          context.Context
@@ -61,7 +60,7 @@ func (s *clientStream) Header() (imetadata.MD, error) {
 // Trailer returns the metadata of the last reply RecvMsg decoded, as gRPC
 // metadata pairs.
 func (s *clientStream) Trailer() imetadata.MD {
-	return imetadata.Pairs(s.imetadatas...)
+	return imetadata.Pairs()
 }
 
 // CloseSend removes the stream from the connection table once and then cancels
@@ -144,14 +143,10 @@ func (s *clientStream) RecvMsg(v any) error {
 	defer reply.Free()
 	var out api.CallOptions
 	reply.apply(&out)
-	s.imetadatas = out.Metadatas
 	if code := codes.Code(out.Code); code != codes.OK {
 		return status.Error(code, out.Desc)
 	}
-	codec, err := s.GetCodec(cmp.Or(out.EncodingName, encoding.Name))
-	if err != nil {
-		return err
-	}
+	codec := GetCodec(cmp.Or(out.EncodingName, encoding.Name))
 	return codec.Unmarshal(reply, v)
 }
 

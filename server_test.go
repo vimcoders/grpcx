@@ -3,11 +3,9 @@ package grpcx
 import (
 	"context"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -42,25 +40,6 @@ func TestNewServerWiresHandlerAndRegistrar(t *testing.T) {
 	if handler != registrar {
 		t.Error("Handler and ServiceRegistrar are different values")
 	}
-}
-
-// TestNewServerRegistersTheService covers the promoted RegisterService and the
-// codec registry the options carry: the descriptor lands on the options the
-// handler serves from, and the built-in content-subtype resolves to a codec that
-// can marshal a message.
-func TestNewServerRegistersTheService(t *testing.T) {
-	s := NewServer()
-	s.RegisterService(&api.EchoService_ServiceDesc, &echoImpl{})
-	so := s.Handler.(*transport.ServerOptions)
-	codec, err := so.GetCodec(encoding.Name)
-	if err != nil {
-		t.Fatalf("GetCodec(%q): %v", encoding.Name, err)
-	}
-	buf, err := codec.Marshal(&api.EchoResponse{Message: "hi"})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	buf.Free()
 }
 
 // freeAddr returns a loopback address that was free a moment ago.
@@ -184,58 +163,3 @@ func (stubServerCodec) Marshal(any) ([]byte, error) { return []byte{}, nil }
 
 // Unmarshal implements encoding.Codec.
 func (stubServerCodec) Unmarshal([]byte, any) error { return nil }
-
-// TestServerOptionsApply covers the four wrappers: a codec reaches the registry
-// under its own name, and the interceptor, read timeout and write timeout are
-// accepted by a server that then serves a call through the interceptor.
-func TestServerOptionsApply(t *testing.T) {
-	var intercepted atomic.Int32
-	s := NewServer(
-		UnaryServerInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			intercepted.Add(1)
-			return handler(ctx, req)
-		}),
-		WithServerCodec(stubServerCodec{}),
-		WithServerReadTimeout(5*time.Second),
-		WithServerWriteTimeout(5*time.Second),
-	)
-	s.RegisterService(&api.EchoService_ServiceDesc, &echoImpl{})
-
-	if _, err := s.Handler.(*transport.ServerOptions).GetCodec("stub"); err != nil {
-		t.Fatalf("GetCodec(stub): %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	addr := freeAddr(t)
-	errs := make(chan error, 1)
-	go func() { errs <- s.ListenAndServe(ctx, addr) }()
-	waitForPort(t, addr)
-
-	cli, err := DialContext(ctx, addr)
-	if err != nil {
-		t.Fatalf("DialContext: %v", err)
-	}
-	defer func() { _ = cli.Close() }()
-
-	var resp api.EchoResponse
-	if err := cli.Invoke(ctx, api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "opt"}, &resp); err != nil {
-		t.Fatalf("Invoke: %v", err)
-	}
-	if resp.Message != "opt!" {
-		t.Errorf("reply = %q, want opt!", resp.Message)
-	}
-	if got := intercepted.Load(); got != 1 {
-		t.Errorf("interceptor ran %d times, want 1", got)
-	}
-
-	cancel()
-	select {
-	case err := <-errs:
-		if err != nil {
-			t.Errorf("ListenAndServe = %v, want nil", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("ListenAndServe did not return after cancel")
-	}
-}

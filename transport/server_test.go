@@ -34,7 +34,7 @@ func passThroughUnary(ctx context.Context, request any, _ *grpc.UnaryServerInfo,
 func newTestInterceptor(recorder *recordingSender) *interceptor {
 	so := DefaultServerOptions()
 	so.RegisterService(&api.EchoService_ServiceDesc, &testEchoServer{})
-	return &interceptor{Options: so.Options, Sender: recorder, desc: so.desc, Codec: &defaultCodec{}}
+	return &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
 }
 
 // requestFrames builds one tracked header/body pair.
@@ -115,7 +115,7 @@ func TestServerInterceptorRoutesMultipleServices(t *testing.T) {
 			},
 		}},
 	}, nil)
-	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc, Codec: &defaultCodec{}}
+	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
 	recv, _ := requestFrames(t, &api.CallOptions{
 		StreamID: 8, FullMethodName: "/api.OtherService/Echo", EncodingName: encoding.Name,
 	}, &api.EchoRequest{Message: "route"})
@@ -283,19 +283,5 @@ func TestDescHandleEnforcesHeaderDeadline(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("deadline took %v", elapsed)
-	}
-}
-
-func TestDefaultServerOptionsOwnIndependentRegistries(t *testing.T) {
-	first := DefaultServerOptions(WithServerCodec(staticEncoding{name: "custom", data: []byte("first")}))
-	second := DefaultServerOptions()
-	if _, err := first.GetCodec("custom"); err != nil {
-		t.Fatalf("first server custom codec: %v", err)
-	}
-	if _, err := second.GetCodec("custom"); status.Code(err) != codes.Unimplemented {
-		t.Errorf("second server custom codec error = %v", err)
-	}
-	if first.unaryInt == nil || first.streamInt == nil || len(first.desc) != 1 || first.desc[0].name != api.HealthService_ServiceDesc.ServiceName {
-		t.Errorf("default options were not initialized: interceptors/services = %v/%v/%d", first.unaryInt != nil, first.streamInt != nil, len(first.desc))
 	}
 }

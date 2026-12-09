@@ -114,17 +114,13 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 	// Resolve the reply-header codec once. DefaultOptions placed the built-in
 	// protobuf entry first under encoding.Name, so appended caller codecs do not
 	// change the header format.
-	codec, err := c.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
 	defer func() { _ = c.Close() }()
 	for {
 		select {
 		case <-ctx.Done():
 			return status.Canceled.Err()
 		default:
-			if err := c.interceptor(ctx, recv, codec); err != nil {
+			if err := c.interceptor(ctx, recv); err != nil {
 				return err
 			}
 		}
@@ -134,14 +130,14 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 // interceptor reads one response header, resolves its RPC by stream id and lets
 // that RPC's Awake read the payload. For an unknown id it reads and frees the
 // payload itself, keeping the connection aligned for the next header.
-func (c *client) interceptor(ctx context.Context, recv Recver, codec Codec) error {
+func (c *client) interceptor(ctx context.Context, recv Recver) error {
 	p, err := recv.Recv()
 	if err != nil {
 		return err
 	}
 	defer p.Free()
 	var opts api.CallOptions
-	if err := codec.Unmarshal(p, &opts); err != nil {
+	if err := Unmarshal(p, &opts); err != nil {
 		return err
 	}
 	s := c.getStream(opts.StreamID)
@@ -315,10 +311,7 @@ func (c *client) getStream(sid uint32) AwakeCloser {
 // error the write either completed or closed the connection, so nothing is left
 // pending on a pooled buffer.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
-	codec, err := c.GetCodec(encoding.Name)
-	if err != nil {
-		return err
-	}
+	codec := c.GetCodec(encoding.Name)
 	b, err := codec.Marshal(req)
 	if err != nil {
 		return err
@@ -355,10 +348,6 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // allocated, so a transport that never registered its built-in codec fails the
 // call instead of writing a header nothing can decode.
 func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
-	codec, err := c.GetCodec(encoding.Name)
-	if err != nil {
-		return nil, err
-	}
 	s, err := c.createUnary(ctx, opts...)
 	if err != nil {
 		return nil, err
@@ -370,7 +359,7 @@ func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ..
 	// resolve both the request and response body codecs.
 	in := api.CallOptions{FullMethodName: method}
 	s.apply(&in)
-	h, err := codec.Marshal(&in)
+	h, err := Marshal(&in)
 	if err != nil {
 		return nil, err
 	}

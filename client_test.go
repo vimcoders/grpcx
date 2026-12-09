@@ -8,6 +8,7 @@ import (
 
 	"github.com/vimcoders/grpcx/balancer"
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -28,14 +29,14 @@ func (b *testBuffer) ReadOnlyData() []byte { return b.data }
 // fakeRoundTripper stands in for a dialed transport: every method the client can
 // reach is a hook, so a test decides what the call sees.
 type fakeRoundTripper struct {
-	roundTrip func(context.Context, string, []byte, ...transport.CallOption) (transport.Buffer, error)
+	roundTrip func(context.Context, string, []byte, ...transport.CallOption) (mem.Buffer, error)
 	invoke    func(context.Context, string, any, any, ...grpc.CallOption) error
 	newStream func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error)
 	closed    bool
 }
 
 // RoundTrip runs the hook.
-func (f *fakeRoundTripper) RoundTrip(ctx context.Context, method string, b []byte, opts ...transport.CallOption) (transport.Buffer, error) {
+func (f *fakeRoundTripper) RoundTrip(ctx context.Context, method string, b []byte, opts ...transport.CallOption) (mem.Buffer, error) {
 	if f.roundTrip == nil {
 		return nil, status.Unimplemented.Err()
 	}
@@ -234,7 +235,7 @@ func TestRoundTripHandsTheFrameToThePicker(t *testing.T) {
 	var sawBody []byte
 	var sawMethod string
 	rt := &fakeRoundTripper{
-		roundTrip: func(_ context.Context, method string, b []byte, opts ...transport.CallOption) (transport.Buffer, error) {
+		roundTrip: func(_ context.Context, method string, b []byte, opts ...transport.CallOption) (mem.Buffer, error) {
 			sawBody = append([]byte(nil), b...)
 			sawMethod = method
 			return &testBuffer{data: []byte("reply")}, nil
@@ -306,7 +307,7 @@ func TestCloseClosesThePicker(t *testing.T) {
 // TestClientImplementsTheInterface covers the compile-time promise the package
 // makes: the unexported client is what DialContext returns.
 func TestClientImplementsTheInterface(t *testing.T) {
-	var _ ClientConnInterface = (*client)(nil)
+	var _ RoundTripper = (*client)(nil)
 }
 
 // TestInvokeReportsAPlainFailureAsUnknown covers the error path: an error that

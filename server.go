@@ -23,10 +23,10 @@ func UnaryServerInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOptio
 	return transport.UnaryServerInterceptor(interceptor)
 }
 
-// WithServerCodec appends an unpooled codec under its own name. A request body
-// uses it when the header names that content-subtype. DefaultOptions registers
-// the built-in proto codec first, so a custom codec named proto does not replace
-// it for bodies or reply headers. Request headers always use defaultCodec.
+// WithServerCodec registers an unpooled V1 adapter under its lowercased codec
+// name in the process-wide registry. A same-name registration replaces the
+// previous entry, including the built-in proto codec. Request headers and bodies
+// both resolve through that registry.
 func WithServerCodec(codec encoding.Codec) ServerOption {
 	return transport.WithServerCodec(codec)
 }
@@ -52,11 +52,11 @@ type Handler = transport.Handler
 
 // ServiceRegistrar is the registration half of the gRPC server interface. It is
 // embedded so RegisterService is promoted onto Server as a method.
-type ServiceRegistrar = transport.ServiceRegistrar
+type ServiceRegistrar = grpc.ServiceRegistrar
 
-// Server accepts connections and serves each one with the built-in unary
-// dispatcher over every registered service. Each connection also exposes the
-// transport's built-in health service.
+// Server accepts connections and serves each one with the unary dispatcher over
+// every explicitly registered service. No health service is registered
+// implicitly.
 type Server struct {
 	Handler
 	ServiceRegistrar

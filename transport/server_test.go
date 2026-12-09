@@ -3,12 +3,12 @@ package transport
 import (
 	"context"
 	"errors"
-	"io"
 	"testing"
 	"time"
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc"
@@ -16,7 +16,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// testEchoServer is a deterministic unary application service.
 type testEchoServer struct {
 	api.UnimplementedEchoServiceServer
 }
@@ -29,38 +28,47 @@ func passThroughUnary(ctx context.Context, request any, _ *grpc.UnaryServerInfo,
 	return handler(ctx, request)
 }
 
-// newTestInterceptor wires the default health service and EchoService to an
-// in-memory sender without opening a network connection.
 func newTestInterceptor(recorder *recordingSender) *interceptor {
 	so := DefaultServerOptions()
 	so.RegisterService(&api.EchoService_ServiceDesc, &testEchoServer{})
-	return &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
+	return &interceptor{
+		Options: so.Options, Sender: recorder, desc: so.desc,
+		CodecV2: encoding.GetCodec(encoding.Name),
+	}
 }
 
-// requestFrames builds one tracked header/body pair.
 func requestFrames(t testing.TB, header *api.CallOptions, request proto.Message) (*sliceRecver, *testBuffer) {
 	t.Helper()
 	body := testMessageBuffer(t, request)
-	return &sliceRecver{buffers: []Buffer{testMessageBuffer(t, header), body}}, body
+	return &sliceRecver{buffers: []mem.Buffer{testMessageBuffer(t, header), body}}, body
 }
 
-// responseFrames decodes the latest response header and returns its raw body.
 func responseFrames(t testing.TB, recorder *recordingSender) (*api.CallOptions, []byte) {
 	t.Helper()
 	frames := recorder.sentFrames()
 	if len(frames) != 2 {
 		t.Fatalf("response contains %d frames, want 2", len(frames))
 	}
-	header := &api.CallOptions{}
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(frames[0]), header); err != nil {
-		t.Fatalf("decode response header: %v", err)
-	}
+	header := decodeCallOptions(t, frames[0])
 	return header, frames[1]
 }
 
 func dispatchTestRequest(t testing.TB, i *interceptor, recv *sliceRecver) error {
 	t.Helper()
 	return i.interceptor(context.Background(), recv)
+}
+
+func TestDefaultServerOptionsRegistersNoServices(t *testing.T) {
+	so := DefaultServerOptions()
+	if len(so.desc) != 0 {
+		t.Errorf("default services = %d, want 0", len(so.desc))
+	}
+	if so.unaryInt == nil || so.streamInt == nil {
+		t.Error("default interceptors are nil")
+	}
+	if so.Options.Timeout() != defaultTimeout {
+		t.Errorf("Timeout = %v, want %v", so.Options.Timeout(), defaultTimeout)
+	}
 }
 
 func TestServerInterceptorServesUnary(t *testing.T) {
@@ -73,15 +81,15 @@ func TestServerInterceptorServesUnary(t *testing.T) {
 	}
 	header, data := responseFrames(t, recorder)
 	response := &api.EchoResponse{}
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(data), response); err != nil {
+	if err := encoding.GetCodec(encoding.Name).Unmarshal(newTestBuffer(data), response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if header.StreamID != 3 || codes.Code(header.Code) != codes.OK || response.Message != "hello!" || body.freed != 1 {
-		t.Errorf("header/response/frees = %+v/%q/%d", header, response.Message, body.freed)
+	if header.StreamID != 3 || codes.Code(header.Code) != codes.OK || response.Message != "hello!" || body.freed.Load() != 1 {
+		t.Errorf("header/response/frees = %+v/%q/%d", header, response.Message, body.freed.Load())
 	}
 }
 
-func TestServerInterceptorServesBuiltInHealth(t *testing.T) {
+func TestServerHealthIsUnimplementedUnlessRegistered(t *testing.T) {
 	recorder := &recordingSender{}
 	recv, body := requestFrames(t, &api.CallOptions{
 		StreamID: 4, FullMethodName: api.HealthService_Ping_FullMethodName, EncodingName: encoding.Name,
@@ -89,12 +97,9 @@ func TestServerInterceptorServesBuiltInHealth(t *testing.T) {
 	if err := dispatchTestRequest(t, newTestInterceptor(recorder), recv); err != nil {
 		t.Fatalf("interceptor: %v", err)
 	}
-	header, data := responseFrames(t, recorder)
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(data), &api.PingResponse{}); err != nil {
-		t.Fatalf("decode health response: %v", err)
-	}
-	if codes.Code(header.Code) != codes.OK || body.freed != 1 {
-		t.Errorf("health header/frees = %+v/%d", header, body.freed)
+	header, _ := responseFrames(t, recorder)
+	if codes.Code(header.Code) != codes.Unimplemented || body.freed.Load() != 1 {
+		t.Errorf("health header/frees = %+v/%d", header, body.freed.Load())
 	}
 }
 
@@ -115,7 +120,7 @@ func TestServerInterceptorRoutesMultipleServices(t *testing.T) {
 			},
 		}},
 	}, nil)
-	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
+	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc, CodecV2: encoding.GetCodec(encoding.Name)}
 	recv, _ := requestFrames(t, &api.CallOptions{
 		StreamID: 8, FullMethodName: "/api.OtherService/Echo", EncodingName: encoding.Name,
 	}, &api.EchoRequest{Message: "route"})
@@ -124,7 +129,7 @@ func TestServerInterceptorRoutesMultipleServices(t *testing.T) {
 	}
 	_, data := responseFrames(t, recorder)
 	response := &api.EchoResponse{}
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(data), response); err != nil {
+	if err := encoding.GetCodec(encoding.Name).Unmarshal(newTestBuffer(data), response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if response.Message != "other:route" {
@@ -143,46 +148,42 @@ func TestServerInterceptorReturnsUnimplemented(t *testing.T) {
 				t.Fatalf("interceptor: %v", err)
 			}
 			header, _ := responseFrames(t, recorder)
-			if codes.Code(header.Code) != codes.Unimplemented || header.Desc != method || body.freed != 1 {
-				t.Errorf("header/frees = %+v/%d", header, body.freed)
+			if codes.Code(header.Code) != codes.Unimplemented || header.Desc != method || body.freed.Load() != 1 {
+				t.Errorf("header/frees = %+v/%d", header, body.freed.Load())
 			}
 		})
 	}
 }
 
-// TestServerInterceptorFreesBothFramesForMalformedHeader verifies the new read
-// boundary: both frames are acquired before header decoding and always released.
-func TestServerInterceptorFreesBothFramesForMalformedHeader(t *testing.T) {
+func TestServerInterceptorConsumesBodyBeforeHeaderDecode(t *testing.T) {
 	recorder := &recordingSender{}
-	header := &testBuffer{data: []byte{0xff}}
-	body := &testBuffer{data: []byte("body")}
-	recv := &sliceRecver{buffers: []Buffer{header, body}}
+	header := newTestBuffer([]byte{0xff})
+	body := newTestBuffer([]byte("already received"))
+	recv := &sliceRecver{buffers: []mem.Buffer{header, body}}
 	err := dispatchTestRequest(t, newTestInterceptor(recorder), recv)
-	if err == nil || recv.calls != 2 || header.freed != 1 || body.freed != 1 || len(recorder.sentFrames()) != 0 {
-		t.Errorf("error/calls/frees/frames = %v/%d/%d/%d/%d", err, recv.calls, header.freed, body.freed, len(recorder.sentFrames()))
+	if err == nil || recv.calls != 2 || header.freed.Load() != 1 || body.freed.Load() != 1 || len(recorder.sentCalls()) != 0 {
+		t.Errorf("error/calls/frees/calls = %v/%d/%d/%d/%d", err, recv.calls, header.freed.Load(), body.freed.Load(), len(recorder.sentCalls()))
 	}
 }
 
-// TestServerInterceptorFreesHeaderWhenBodyReadFails verifies ownership of the
-// header even when no complete request pair can be dispatched.
-func TestServerInterceptorFreesHeaderWhenBodyReadFails(t *testing.T) {
-	recorder := &recordingSender{}
-	header := testMessageBuffer(t, &api.CallOptions{})
-	recv := &sliceRecver{buffers: []Buffer{header}, err: io.ErrUnexpectedEOF}
-	err := dispatchTestRequest(t, newTestInterceptor(recorder), recv)
-	if !errors.Is(err, io.ErrUnexpectedEOF) || recv.calls != 2 || header.freed != 1 || len(recorder.sentFrames()) != 0 {
-		t.Errorf("error/calls/header frees/frames = %v/%d/%d/%d", err, recv.calls, header.freed, len(recorder.sentFrames()))
-	}
-}
-
-func TestServerInterceptorUnknownCodecStopsBeforeResponse(t *testing.T) {
+func TestServerUnknownSubtypeUsesProtobufFallback(t *testing.T) {
 	recorder := &recordingSender{}
 	recv, body := requestFrames(t, &api.CallOptions{
 		StreamID: 6, FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: "missing",
-	}, &api.EchoRequest{})
-	err := dispatchTestRequest(t, newTestInterceptor(recorder), recv)
-	if status.Code(err) != codes.Unimplemented || len(recorder.sentFrames()) != 0 || body.freed != 1 {
-		t.Errorf("error/frames/frees = %v/%d/%d", err, len(recorder.sentFrames()), body.freed)
+	}, &api.EchoRequest{Message: "fallback"})
+	if err := dispatchTestRequest(t, newTestInterceptor(recorder), recv); err != nil {
+		t.Fatalf("interceptor with unknown subtype: %v", err)
+	}
+	header, data := responseFrames(t, recorder)
+	if codes.Code(header.Code) != codes.OK || header.EncodingName != "missing" || body.freed.Load() != 1 {
+		t.Errorf("header/frees = %+v/%d", header, body.freed.Load())
+	}
+	var response api.EchoResponse
+	if err := encoding.GetCodec("missing").Unmarshal(newTestBuffer(data), &response); err != nil {
+		t.Fatalf("decode fallback response: %v", err)
+	}
+	if response.Message != "fallback!" {
+		t.Errorf("Message = %q, want fallback!", response.Message)
 	}
 }
 
@@ -202,10 +203,13 @@ func TestDescHandleMapsHandlerError(t *testing.T) {
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
 	})
 	if err != nil {
-		t.Fatalf("unary: %v", err)
+		t.Fatalf("Handle: %v", err)
 	}
-	if _, ok := value.(*api.Empty); !ok || codes.Code(mergedCallOptions(info).Code) != codes.ResourceExhausted || payload.freed != 1 {
-		t.Errorf("reply/header/frees = %T/%+v/%d", value, mergedCallOptions(info), payload.freed)
+	if _, ok := value.(*api.Empty); !ok || codes.Code(mergedCallOptions(info).Code) != codes.ResourceExhausted {
+		t.Errorf("reply/header = %T/%+v", value, mergedCallOptions(info))
+	}
+	if payload.freed.Load() != 0 {
+		t.Error("desc.Handle freed the borrowed request body")
 	}
 }
 
@@ -216,11 +220,11 @@ func TestDescHandleValidatesMetadata(t *testing.T) {
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name, Metadatas: []string{"odd"},
 	})
 	if err != nil {
-		t.Fatalf("unary: %v", err)
+		t.Fatalf("Handle: %v", err)
 	}
 	header := mergedCallOptions(info)
-	if _, ok := value.(*api.Empty); !ok || codes.Code(header.Code) != codes.InvalidArgument || payload.freed != 1 {
-		t.Errorf("reply/header/frees = %T/%+v/%d", value, header, payload.freed)
+	if _, ok := value.(*api.Empty); !ok || codes.Code(header.Code) != codes.InvalidArgument {
+		t.Errorf("reply/header = %T/%+v", value, header)
 	}
 }
 
@@ -248,7 +252,7 @@ func TestDescHandlePassesMetadataToHandler(t *testing.T) {
 		Metadatas: []string{"request-key", "request-value"},
 	})
 	if err != nil {
-		t.Fatalf("unary: %v", err)
+		t.Fatalf("Handle: %v", err)
 	}
 	if value.(*api.EchoResponse).Message != "metadata" || codes.Code(mergedCallOptions(info).Code) != codes.OK {
 		t.Errorf("reply/header = %v/%+v", value, mergedCallOptions(info))
@@ -276,12 +280,23 @@ func TestDescHandleEnforcesHeaderDeadline(t *testing.T) {
 		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name, Timeout: 1,
 	})
 	if err != nil {
-		t.Fatalf("unary: %v", err)
+		t.Fatalf("Handle: %v", err)
 	}
 	if _, ok := value.(*api.Empty); !ok || codes.Code(mergedCallOptions(info).Code) != codes.DeadlineExceeded {
 		t.Errorf("reply/header = %T/%+v", value, mergedCallOptions(info))
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("deadline took %v", elapsed)
+	}
+}
+
+func TestServerInterceptorPropagatesSenderFailure(t *testing.T) {
+	boom := errors.New("write")
+	recorder := &recordingSender{err: boom}
+	recv, _ := requestFrames(t, &api.CallOptions{
+		StreamID: 3, FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
+	}, &api.EchoRequest{})
+	if err := dispatchTestRequest(t, newTestInterceptor(recorder), recv); !errors.Is(err, boom) {
+		t.Errorf("interceptor error = %v, want write failure", err)
 	}
 }

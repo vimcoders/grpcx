@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
+	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 )
 
-// TestClientAllocatesDisjointIDs verifies odd unary and even stream sequences.
 func TestClientAllocatesDisjointIDs(t *testing.T) {
 	c, _ := newTestClient()
 	defer func() { _ = c.Close() }()
@@ -20,7 +22,7 @@ func TestClientAllocatesDisjointIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("createUnary 1: %v", err)
 	}
-	s1, err := c.createStream(context.Background())
+	s1, err := c.createStream(context.Background(), "/api.EchoService/Stream")
 	if err != nil {
 		t.Fatalf("createStream 1: %v", err)
 	}
@@ -28,7 +30,7 @@ func TestClientAllocatesDisjointIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("createUnary 2: %v", err)
 	}
-	s2, err := c.createStream(context.Background())
+	s2, err := c.createStream(context.Background(), "/api.EchoService/Stream")
 	if err != nil {
 		t.Fatalf("createStream 2: %v", err)
 	}
@@ -45,7 +47,35 @@ func TestClientAllocatesDisjointIDs(t *testing.T) {
 	}
 }
 
-// TestClientSharesMaxStreams verifies one common capacity budget.
+func TestClientUnaryContextAndMetadata(t *testing.T) {
+	c, _ := newTestClient()
+	defer func() { _ = c.Close() }()
+	ctx := metadata.WithMetadata(context.Background(), map[string]string{"request-key": "request-value"})
+	s, err := c.createUnary(ctx, &CallOptions{StreamID: 99, FullMethodName: "/explicit"})
+	if err != nil {
+		t.Fatalf("createUnary: %v", err)
+	}
+	header := mergedCallOptions(s.CallOption)
+	if header.StreamID != 1 || header.FullMethodName != "/explicit" || header.EncodingName != encoding.Name {
+		t.Errorf("header = %+v", header)
+	}
+	if len(header.Metadatas) != 2 || header.Metadatas[0] != "request-key" || header.Metadatas[1] != "request-value" {
+		t.Errorf("metadata = %v", header.Metadatas)
+	}
+	deadline, ok := s.Context().Deadline()
+	if !ok || time.Until(deadline) > c.readTimeout {
+		t.Errorf("unary deadline = %v/%v, want at most readTimeout", deadline, ok)
+	}
+
+	stream, err := c.createStream(context.Background(), "/stream")
+	if err != nil {
+		t.Fatalf("createStream: %v", err)
+	}
+	if _, ok := stream.Context().Deadline(); ok {
+		t.Error("createStream added a deadline without one on the caller context")
+	}
+}
+
 func TestClientSharesMaxStreams(t *testing.T) {
 	c, _ := newTestClient()
 	defer func() { _ = c.Close() }()
@@ -54,22 +84,24 @@ func TestClientSharesMaxStreams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("createUnary: %v", err)
 	}
-	if _, err := c.createStream(context.Background()); status.Code(err) != codes.ResourceExhausted {
+	if _, err := c.createStream(context.Background(), "/api.EchoService/Stream"); status.Code(err) != codes.ResourceExhausted {
 		t.Errorf("createStream at capacity = %v, want ResourceExhausted", err)
 	}
 	if err := u.CloseSend(); err != nil {
 		t.Fatalf("CloseSend: %v", err)
 	}
-	if _, err := c.createStream(context.Background()); err != nil {
+	if _, err := c.createStream(context.Background(), "/api.EchoService/Stream"); err != nil {
 		t.Fatalf("createStream after cleanup: %v", err)
 	}
 }
 
-// TestNewStreamChecksDescriptorShape verifies rejection and allocation branches.
 func TestNewStreamChecksDescriptorShape(t *testing.T) {
 	c, _ := newTestClient()
 	defer func() { _ = c.Close() }()
-	for _, desc := range []*grpc.StreamDesc{{StreamName: "Download", ServerStreams: true}, {StreamName: "Chat", ClientStreams: true, ServerStreams: true}} {
+	for _, desc := range []*grpc.StreamDesc{
+		{StreamName: "Download", ServerStreams: true},
+		{StreamName: "Chat", ClientStreams: true, ServerStreams: true},
+	} {
 		stream, err := c.NewStream(context.Background(), desc, "/api.EchoService/"+desc.StreamName)
 		if stream != nil || status.Code(err) != codes.Unimplemented {
 			t.Errorf("NewStream(%s) = %T/%v, want nil/Unimplemented", desc.StreamName, stream, err)
@@ -89,58 +121,132 @@ func TestNewStreamChecksDescriptorShape(t *testing.T) {
 	}
 }
 
-// TestClientRoundTripForwardsMethodAndReturnsReply covers the synchronous RPC path.
+func TestClientInterceptorDrainsUnknownStream(t *testing.T) {
+	c, _ := newTestClient()
+	defer func() { _ = c.Close() }()
+	header := testMessageBuffer(t, &api.CallOptions{StreamID: 0, EncodingName: encoding.Name})
+	payload := newTestBuffer([]byte("orphan"))
+	recv := &sliceRecver{buffers: []mem.Buffer{header, payload}}
+	if err := c.interceptor(context.Background(), recv); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	if recv.calls != 2 || header.freed.Load() != 1 || payload.freed.Load() != 1 {
+		t.Errorf("calls/frees = %d/%d/%d, want 2/1/1", recv.calls, header.freed.Load(), payload.freed.Load())
+	}
+}
+
+func TestClientInterceptorAwakesMatchingRPC(t *testing.T) {
+	c, _ := newTestClient()
+	defer func() { _ = c.Close() }()
+	u, err := c.createUnary(context.Background())
+	if err != nil {
+		t.Fatalf("createUnary: %v", err)
+	}
+	header := testMessageBuffer(t, &api.CallOptions{StreamID: 1, EncodingName: encoding.Name})
+	payload := newTestBuffer([]byte("answer"))
+	recv := &sliceRecver{buffers: []mem.Buffer{header, payload}}
+	if err := c.interceptor(context.Background(), recv); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	response, err := u.Recv()
+	if err != nil {
+		t.Fatalf("Recv: %v", err)
+	}
+	if string(response.ReadOnlyData()) != "answer" || payload.freed.Load() != 0 {
+		t.Errorf("response/frees = %q/%d", response.ReadOnlyData(), payload.freed.Load())
+	}
+	response.Free()
+}
+
 func TestClientRoundTripForwardsMethodAndReturnsReply(t *testing.T) {
 	c, sender := newTestClient()
 	defer func() { _ = c.Close() }()
-	var responsePayload *testBuffer
-	sender.onSend = func() {
+	responsePayload := testMessageBuffer(t, &api.EchoResponse{Message: "pong"})
+	sender.onSend = func([][]byte) error {
 		s := c.getStream(1).(*clientStream)
-		responsePayload = testMessageBuffer(t, &api.EchoResponse{Message: "pong"})
 		s.c <- &reply{Buffer: responsePayload, CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.OK)})}
+		return nil
 	}
-	response, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, []byte("request"))
+	response, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, []byte("request"), &CallOptions{StreamID: 99})
 	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
 	decoded := &api.EchoResponse{}
-	if err := (&defaultCodec{}).Unmarshal(response, decoded); err != nil || decoded.Message != "pong" {
+	if err := encoding.GetCodec(encoding.Name).Unmarshal(response, decoded); err != nil || decoded.Message != "pong" {
 		t.Errorf("response = %q, %v", decoded.Message, err)
 	}
 	response.Free()
 	frames := sender.sentFrames()
-	header := &api.CallOptions{}
 	if len(frames) != 2 {
 		t.Fatalf("RoundTrip wrote %d frames", len(frames))
 	}
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(frames[0]), header); err != nil {
-		t.Fatalf("decode request header: %v", err)
+	header := decodeCallOptions(t, frames[0])
+	if header.FullMethodName != api.EchoService_Echo_FullMethodName || header.StreamID != 1 || string(frames[1]) != "request" {
+		t.Errorf("header/body = %+v/%q", header, frames[1])
 	}
-	if header.FullMethodName != api.EchoService_Echo_FullMethodName || header.StreamID != 1 || responsePayload.freed != 1 {
-		t.Errorf("header/frees = %+v/%d", header, responsePayload.freed)
+	if responsePayload.freed.Load() != 1 {
+		t.Errorf("caller-owned reply freed %d times, want 1", responsePayload.freed.Load())
+	}
+	if c.getStream(1) != nil {
+		t.Error("RoundTrip left its completed stream registered")
 	}
 }
 
-// TestClientRoundTripReturnsPeerStatus verifies error payload release.
 func TestClientRoundTripReturnsPeerStatus(t *testing.T) {
 	c, sender := newTestClient()
 	defer func() { _ = c.Close() }()
-	payload := &testBuffer{data: []byte("empty")}
-	sender.onSend = func() {
+	payload := newTestBuffer([]byte("empty"))
+	sender.onSend = func([][]byte) error {
 		s := c.getStream(1).(*clientStream)
 		s.c <- &reply{Buffer: payload, CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.ResourceExhausted), Desc: "busy"})}
+		return nil
 	}
 	response, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, nil)
-	if response != nil || status.Code(err) != codes.ResourceExhausted || payload.freed != 1 {
-		t.Errorf("response/error/frees = %v/%v/%d", response, err, payload.freed)
+	if response != nil || status.Code(err) != codes.ResourceExhausted || payload.freed.Load() != 1 {
+		t.Errorf("response/error/frees = %v/%v/%d", response, err, payload.freed.Load())
 	}
 }
 
-// TestClientCloseCancelsEveryRPC verifies idempotent teardown.
+func TestClientRoundTripSendFailureCleansUp(t *testing.T) {
+	c, sender := newTestClient()
+	boom := errors.New("send")
+	sender.err = boom
+	response, err := c.RoundTrip(context.Background(), "/api.EchoService/Echo", nil)
+	if response != nil || !errors.Is(err, boom) {
+		t.Errorf("RoundTrip = %v/%v, want send failure", response, err)
+	}
+	if len(c.streams) != 0 {
+		t.Errorf("streams after send failure = %d, want 0", len(c.streams))
+	}
+}
+
+func TestClientInvokeRoundTrip(t *testing.T) {
+	c, sender := newTestClient()
+	defer func() { _ = c.Close() }()
+	sender.onSend = func([][]byte) error {
+		s := c.getStream(1).(*clientStream)
+		s.c <- &reply{
+			Buffer:     testMessageBuffer(t, &api.EchoResponse{Message: "invoke"}),
+			CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.OK)}),
+		}
+		return nil
+	}
+	var out api.EchoResponse
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "request"}, &out); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if out.Message != "invoke" {
+		t.Errorf("Message = %q, want invoke", out.Message)
+	}
+	if err := c.Invoke(context.Background(), "/bad", struct{}{}, &out); status.Code(err) != codes.Unimplemented {
+		t.Errorf("non-protobuf request code = %v, want Unimplemented", status.Code(err))
+	}
+}
+
 func TestClientCloseCancelsEveryRPC(t *testing.T) {
 	c, sender := newTestClient()
 	u, _ := c.createUnary(context.Background())
-	s, _ := c.createStream(context.Background())
+	s, _ := c.createStream(context.Background(), "/api.EchoService/Stream")
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -150,13 +256,13 @@ func TestClientCloseCancelsEveryRPC(t *testing.T) {
 	if !errors.Is(u.Context().Err(), context.Canceled) || !errors.Is(s.Context().Err(), context.Canceled) {
 		t.Errorf("RPC contexts = %v/%v", u.Context().Err(), s.Context().Err())
 	}
-	if len(c.streams) != 0 || c.maxStreams != 0 || sender.closes != 1 {
-		t.Errorf("streams/max/closes = %d/%d/%d", len(c.streams), c.maxStreams, sender.closes)
+	if len(c.streams) != 0 || c.maxStreams != 0 || sender.closes.Load() != 1 {
+		t.Errorf("streams/max/closes = %d/%d/%d", len(c.streams), c.maxStreams, sender.closes.Load())
 	}
 	if _, err := c.createUnary(context.Background()); status.Code(err) != codes.Unavailable {
 		t.Errorf("createUnary after Close = %v", err)
 	}
-	if _, err := c.createStream(context.Background()); status.Code(err) != codes.Unavailable {
+	if _, err := c.createStream(context.Background(), "/api.EchoService/Stream"); status.Code(err) != codes.Unavailable {
 		t.Errorf("createStream after Close = %v", err)
 	}
 }

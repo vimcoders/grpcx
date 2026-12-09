@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"google.golang.org/grpc"
 )
 
@@ -19,12 +20,9 @@ const (
 	// messageLengthMax caps a single frame payload, aligned with the standard
 	// gRPC default.
 	messageLengthMax = 4 * 1024 * 1024
-	// readBufSize is the per-connection read-ahead; the channel sizes its
-	// bufio.Reader to min(messageLengthMax, readBufSize). A quarter of
-	// messageLengthMax is enough: the reader only has to cover the 4-byte frame
-	// header and payloads that arrive in bursts. A payload at least this large
-	// is read directly once the buffer drains. messageLengthMax itself cost
-	// 4MB of heap per connection.
+	// readBufSize caps the channel's per-connection read-ahead buffer at 32 KiB.
+	// Larger payloads are read directly after the buffered prefix is drained;
+	// allocating messageLengthMax here would instead reserve 4 MiB per connection.
 	readBufSize = 32 * 1024
 	// defaultMaxStreams is the default maximum number of concurrent streams
 	// per connection.
@@ -62,7 +60,7 @@ type RoundTripper interface {
 	//
 	// The frames are written before RoundTrip returns, so the caller may reuse
 	// p as soon as RoundTrip has returned, whichever way the call ended.
-	RoundTrip(context.Context, string, []byte, ...CallOption) (Buffer, error)
+	RoundTrip(context.Context, string, []byte, ...CallOption) (mem.Buffer, error)
 	grpc.ClientConnInterface
 	io.Closer
 }
@@ -80,7 +78,7 @@ type Sender interface {
 // The buffer is owned by the caller, and its Free returns it to the pool; a
 // zero-length frame comes back as an empty Buffer rather than nil.
 type Recver interface {
-	Recv() (Buffer, error)
+	Recv() (mem.Buffer, error)
 }
 
 // SendCloser is a Sender that also closes the connection. Frames a Send was
@@ -113,51 +111,12 @@ type Channel interface {
 	Recver
 }
 
-// ServiceRegistrar is the registration half of the gRPC server interface.
-// ServerOptions implements it, so a Server can embed it and keep
-// RegisterService a promoted method without owning a field for it.
-type ServiceRegistrar = grpc.ServiceRegistrar
-
-// Buffer is one frame payload and the right to free it: ReadOnlyData is the
-// bytes as they arrived, Free returns the storage to the pool.
-//
-// Free is not idempotent — the value carries no reference count — so a Buffer
-// has exactly one owner at a time and is freed exactly once. RoundTrip hands
-// the reply over to the caller under that rule; the server side frees a
-// buffer as soon as the handler is done with it.
-type Buffer interface {
-	Free()
-	ReadOnlyData() []byte
-}
-
-// Codec turns one message into a Buffer and back.
-//
-// Marshal returns a buffer the caller owns and frees: it can come from the
-// frame pool, in which case Free returns it, or from an encoding that allocates
-// its own bytes, in which case Free is a no-op. Unmarshal only reads the
-// buffer; ownership stays with the caller. Name is the content-subtype the codec
-// advertises on the wire, and it is the key the registry resolves a header
-// against.
-//
-// Two wrappers exist. defaultCodec is the built-in entry and handles
-// proto.Message with protobuf in both directions, using a pool buffer when
-// marshalling, and holds nothing else: a value that is not a proto.Message is
-// refused with Unimplemented there. emptyCodec delegates every value, proto
-// included, and hands out buffers the pool never owns. Every codec a caller
-// registers through WithCodec or WithServerCodec is wrapped in emptyCodec, so a
-// custom encoding never reaches the pool.
-type Codec interface {
-	Name() string
-	Marshal(any) (Buffer, error)
-	Unmarshal(Buffer, any) error
-}
-
 // reply couples one response payload with its decoded CallOption. The option
 // carries status, subtype and metadata; Buffer is embedded so ownership and
 // read-only access travel together through the receive slot.
 type reply struct {
 	CallOption
-	Buffer
+	mem.Buffer
 }
 
 // CallOption mutates the outgoing request header before it is marshalled.

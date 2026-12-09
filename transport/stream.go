@@ -30,13 +30,12 @@ import (
 )
 
 // clientStream is the client-side state of a non-server-streaming RPC. Sender
-// carries the connection, and its embedded Options the codec registry, both
-// copied from client. CallOption retains the method plus the allocated stream id
-// and subtype, and imetadatas holds the last reply's metadata for Trailer.
+// carries the connection and Options carries its timeout configuration.
+// CallOption retains the method, allocated stream id and body subtype. Replies
+// share a single-slot receive channel owned by the connection's dispatch loop.
 //
 // Context, SendMsg, RecvMsg, CloseSend, Header and Trailer are implemented
-// directly. Header reports the request metadata the stream carries; Trailer
-// reports the last reply's metadata. Neither waits on the peer.
+// directly. Header reports the request metadata; Trailer is always empty.
 type clientStream struct {
 	Sender
 	Options
@@ -57,8 +56,7 @@ func (s *clientStream) Header() (imetadata.MD, error) {
 	return imetadata.Pairs(in.Metadatas...), nil
 }
 
-// Trailer returns the metadata of the last reply RecvMsg decoded, as gRPC
-// metadata pairs.
+// Trailer currently returns empty metadata: response metadata is not retained.
 func (s *clientStream) Trailer() imetadata.MD {
 	return imetadata.Pairs()
 }
@@ -122,7 +120,11 @@ func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	sender := sender{Options: s.Options, Sender: s.Sender}
+	sender := sender{
+		Options: s.Options,
+		Sender:  s.Sender,
+		CodecV2: encoding.GetCodec(encoding.Name),
+	}
 	return sender.send(v, s.CallOption)
 }
 
@@ -130,13 +132,13 @@ func (s *clientStream) SendMsg(v any) error {
 // ended. Otherwise it waits for one response, applies the reply status, then
 // decodes into v and frees the payload. A non-OK code becomes a status error with
 // the peer's description. An OK payload is decoded through the codec named by the
-// reply, or encoding.Name when that name is empty; a name this side does not
-// register is Unimplemented. The reply metadata is kept for Trailer.
+// reply, or encoding.Name when that name is empty; unknown names use the built-in
+// protobuf fallback. Response metadata is not retained.
 func (s *clientStream) RecvMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	reply, err := s.recv()
+	reply, err := s.Recv()
 	if err != nil {
 		return err
 	}
@@ -146,14 +148,14 @@ func (s *clientStream) RecvMsg(v any) error {
 	if code := codes.Code(out.Code); code != codes.OK {
 		return status.Error(code, out.Desc)
 	}
-	codec := GetCodec(cmp.Or(out.EncodingName, encoding.Name))
+	codec := encoding.GetCodec(cmp.Or(out.EncodingName, encoding.Name))
 	return codec.Unmarshal(reply, v)
 }
 
-// recv waits for a queued response or stream termination. Cancellation maps to
+// Recv waits for a queued response or stream termination. Cancellation maps to
 // codes.Canceled and deadline expiry to codes.Unavailable. A closed receive
 // channel also reports Canceled; normal Close cancels without closing it.
-func (s *clientStream) recv() (*reply, error) {
+func (s *clientStream) Recv() (*reply, error) {
 	select {
 	case <-s.ctx.Done():
 		if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {

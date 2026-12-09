@@ -7,6 +7,7 @@ import (
 	"github.com/vimcoders/grpcx/balancer"
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/transport"
 
 	"google.golang.org/grpc"
@@ -21,13 +22,13 @@ type CallOption = transport.CallOption
 // the encoding name of a framed call.
 type CallOptions = transport.CallOptions
 
-// Buffer is transport.Buffer, the frame payload RoundTrip hands back and the
-// right to free it.
-type Buffer = transport.Buffer
+// Buffer is mem.Buffer, the frame payload RoundTrip hands back and the right
+// to free it.
+type Buffer = mem.Buffer
 
-// ClientConnInterface is the client-side connection: unary and framed calls
-// plus Close.
-type ClientConnInterface = transport.RoundTripper
+// RoundTripper is the client-side connection: unary and framed calls, stream
+// creation, and Close.
+type RoundTripper = transport.RoundTripper
 
 // MergeCallOptions merges opts into dest in the order given, so a framed call
 // can build its header from the same CallOption values a unary call takes. The
@@ -42,12 +43,10 @@ func MergeCallOptions(dest *api.CallOptions, opts ...CallOption) {
 // Option configures a client before it dials.
 type Option func(c *client)
 
-// WithCodec forwards transport.WithCodec, which appends an unpooled codec to
-// each dialed transport's registry. DefaultOptions installs the built-in proto
-// codec before these options run, and GetCodec uses first-match lookup, so a
-// custom codec cannot replace the proto entry used by Invoke and call headers.
-// Custom subtypes are primarily useful for server request bodies that name them.
-// A nil codec is stored as given and panics if a lookup reaches it.
+// WithCodec forwards transport.WithCodec. Applying that option registers an
+// unpooled V1 adapter in the process-wide registry, replacing any same-name
+// entry. It therefore affects every transport and server in the process; nil
+// panics when the registry reads the codec name.
 func WithCodec(codec encoding.Codec) Option {
 	return func(c *client) {
 		c.opts = append(c.opts, transport.WithCodec(codec))
@@ -81,11 +80,11 @@ func WithMaxStreams(n uint32) Option {
 	}
 }
 
-// client is the ClientConnInterface implementation: it holds the unary
-// interceptor, the transport options and the balancer picker. It has no codec
-// field of its own — WithCodec only appends a transport option, and each dialed
-// transport builds its own Codec. The picker's Close is what stops the
-// keepalive loop, so the client keeps no cancel function of its own.
+// client is the RoundTripper implementation: it holds the unary interceptor,
+// transport options and balancer picker. WithCodec appends a transport option;
+// applying it mutates the process-wide codec registry rather than client state.
+// The picker's Close stops the keepalive loop, so the client has no cancel
+// function of its own.
 type client struct {
 	balancer.Picker
 	unaryInt UnaryClientInterceptor
@@ -95,7 +94,7 @@ type client struct {
 // DialContext builds a client for endpoint: it installs the default unary
 // interceptor, applies the options, dials through the balancer under the
 // caller's ctx and keeps the resulting picker.
-func DialContext(ctx context.Context, endpoint string, opts ...Option) (ClientConnInterface, error) {
+func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTripper, error) {
 	c := client{
 		unaryInt: func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
 			return invoke.Invoke(ctx, method, req, reply, opts...)
@@ -113,7 +112,7 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (ClientCo
 }
 
 // Dial connects to endpoint using the background context.
-func Dial(endpoint string, opts ...Option) (ClientConnInterface, error) {
+func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 	return DialContext(context.Background(), endpoint, opts...)
 }
 
@@ -155,13 +154,10 @@ func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method st
 	return cc.NewStream(ctx, desc, method, opts...)
 }
 
-// Close closes the picker, which cancels the balancer's context. The keepalive
-// loop returns on that cancel and empties the pool, but it does not close the
-// backend transports: each one is closed by its own receive loop once the read
-// deadline fires.
-//
-// Close therefore returns without blocking, and the fds are released a read
-// time later — defaultReadTimeout, three keepalive periods.
+// Close closes the picker, which cancels the balancer's keepalive context. It
+// does not directly close the backend transports: each receive loop retains
+// ownership of its connection and exits when that connection ends. Close returns
+// without waiting for those loops.
 func (c *client) Close() error {
 	return c.Picker.Close()
 }

@@ -150,16 +150,3 @@ func TestListenAndServeReportsABusyAddress(t *testing.T) {
 		t.Fatal("ListenAndServe on a busy address returned nil")
 	}
 }
-
-// stubServerCodec is a codec the server registry can hold without changing the
-// wire format: nothing in this test calls it.
-type stubServerCodec struct{}
-
-// Name implements encoding.Codec.
-func (stubServerCodec) Name() string { return "stub" }
-
-// Marshal implements encoding.Codec.
-func (stubServerCodec) Marshal(any) ([]byte, error) { return []byte{}, nil }
-
-// Unmarshal implements encoding.Codec.
-func (stubServerCodec) Unmarshal([]byte, any) error { return nil }

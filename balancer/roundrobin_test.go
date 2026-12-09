@@ -7,27 +7,25 @@ import (
 	"time"
 
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/resolver"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 )
 
-// fakeRT stands in for one dialed backend: its HealthService/Ping response is
-// configurable and every other call is a no-op.
+// fakeRT stands in for one dialed backend and configures its health RPC result.
 type fakeRT struct {
 	pingErr error
 	pings   int
+	closes  int
 }
 
-// RoundTrip implements transport.RoundTripper.
-func (f *fakeRT) RoundTrip(context.Context, string, []byte, ...transport.CallOption) (transport.Buffer, error) {
-	return nil, nil
+func (f *fakeRT) RoundTrip(context.Context, string, []byte, ...transport.CallOption) (mem.Buffer, error) {
+	return nil, status.Unimplemented.Err()
 }
 
-// Invoke implements the health RPC used by RoundRobin.Ping.
 func (f *fakeRT) Invoke(_ context.Context, method string, _, _ any, _ ...grpc.CallOption) error {
 	if method != api.HealthService_Ping_FullMethodName {
 		return status.Unimplemented.Err()
@@ -36,20 +34,19 @@ func (f *fakeRT) Invoke(_ context.Context, method string, _, _ any, _ ...grpc.Ca
 	return f.pingErr
 }
 
-// NewStream implements grpc.ClientConnInterface.
 func (f *fakeRT) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
 	return nil, status.Unimplemented.Err()
 }
 
-// Close implements io.Closer.
-func (f *fakeRT) Close() error { return nil }
-
-// newRoundRobin builds a balancer over the given backends.
-func newRoundRobin(rts ...transport.RoundTripper) *RoundRobin {
-	return &RoundRobin{rts: rts, limit: defaultLimit}
+func (f *fakeRT) Close() error {
+	f.closes++
+	return nil
 }
 
-// resolved returns n addresses, enough for Ping to want n backends.
+func newRoundRobin(rts ...transport.RoundTripper) *RoundRobin {
+	return &RoundRobin{cc: rts}
+}
+
 func resolved(n int) []resolver.Address {
 	addrs := make([]resolver.Address, n)
 	for i := range addrs {
@@ -58,8 +55,6 @@ func resolved(n int) []resolver.Address {
 	return addrs
 }
 
-// TestPickRotates covers the rotation: each pick advances one backend, in order
-// and wrapping at the end.
 func TestPickRotates(t *testing.T) {
 	rts := []transport.RoundTripper{&fakeRT{}, &fakeRT{}, &fakeRT{}}
 	rr := newRoundRobin(rts...)
@@ -74,8 +69,6 @@ func TestPickRotates(t *testing.T) {
 	}
 }
 
-// TestPickReportsAnEmptyPool covers the no-backend case: Unavailable, so the
-// caller can retry.
 func TestPickReportsAnEmptyPool(t *testing.T) {
 	rr := newRoundRobin()
 	if _, err := rr.Pick(context.Background(), PickInfo{}); status.Code(err) != codes.Unavailable {
@@ -83,49 +76,79 @@ func TestPickReportsAnEmptyPool(t *testing.T) {
 	}
 }
 
-// TestLimitReportsThePoolCap covers the field the keepalive loop zeroes on
-// exit: it starts at the default.
-func TestLimitReportsThePoolCap(t *testing.T) {
-	if got := newRoundRobin().Limit(); got != defaultLimit {
-		t.Errorf("Limit = %d, want %d", got, defaultLimit)
-	}
-}
-
-// TestPingStopsAtTheResolvedCount covers the surplus rule: more backends than
-// the endpoint resolves to are dropped.
-func TestPingStopsAtTheResolvedCount(t *testing.T) {
-	rr := newRoundRobin(&fakeRT{}, &fakeRT{}, &fakeRT{})
+func TestPingRetainsHealthyAndHealthUnawareBackends(t *testing.T) {
+	healthy := &fakeRT{}
+	unimplemented := &fakeRT{pingErr: status.Unimplemented.Err()}
+	rr := newRoundRobin(healthy, unimplemented)
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(2), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) { return &fakeRT{}, nil }
-	if err := rr.Ping(context.Background()); err != nil {
-		t.Fatalf("Ping: %v", err)
-	}
-	if got := len(rr.rts); got != 2 {
-		t.Errorf("pool holds %d backends, want 2", got)
-	}
-}
-
-// TestPingStopsAtTheLimit covers the cap: the resolved count cannot push the
-// pool past Limit.
-func TestPingStopsAtTheLimit(t *testing.T) {
-	rr := newRoundRobin(&fakeRT{}, &fakeRT{}, &fakeRT{})
-	rr.limit = 1
-	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(3), nil }
 	rr.dial = func(context.Context) (transport.RoundTripper, error) {
-		t.Fatal("dialed past the limit")
+		t.Fatal("Ping dialed despite two retained backends")
 		return nil, nil
 	}
 	if err := rr.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	if got := len(rr.rts); got != 1 {
-		t.Errorf("pool holds %d backends, want 1", got)
+	if len(rr.cc) != 2 || rr.cc[0] != healthy || rr.cc[1] != unimplemented {
+		t.Errorf("pool = %v, want both original backends", rr.cc)
+	}
+	if healthy.pings != 1 || unimplemented.pings != 1 {
+		t.Errorf("pings = %d/%d, want 1/1", healthy.pings, unimplemented.pings)
 	}
 }
 
-// TestPingDialsUpToTheResolvedCount covers the growth path: an empty pool is
-// filled with one dial per resolved address.
-func TestPingDialsUpToTheResolvedCount(t *testing.T) {
+func TestPingReplacesFailedBackendWithoutClosingIt(t *testing.T) {
+	failed := &fakeRT{pingErr: status.Unavailable.Err()}
+	replacement := &fakeRT{}
+	rr := newRoundRobin(failed)
+	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(1), nil }
+	rr.dial = func(context.Context) (transport.RoundTripper, error) { return replacement, nil }
+	if err := rr.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if len(rr.cc) != 1 || rr.cc[0] != replacement {
+		t.Errorf("pool = %v, want replacement", rr.cc)
+	}
+	if failed.closes != 0 {
+		t.Errorf("Ping closed dropped backend %d times", failed.closes)
+	}
+}
+
+func TestPingStopsAtResolvedCount(t *testing.T) {
+	first, second, surplus := &fakeRT{}, &fakeRT{}, &fakeRT{}
+	rr := newRoundRobin(first, second, surplus)
+	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(2), nil }
+	rr.dial = func(context.Context) (transport.RoundTripper, error) {
+		t.Fatal("dialed despite a full pool")
+		return nil, nil
+	}
+	if err := rr.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if len(rr.cc) != 2 || rr.cc[0] != first || rr.cc[1] != second || surplus.closes != 0 {
+		t.Errorf("pool/surplus closes = %v/%d", rr.cc, surplus.closes)
+	}
+}
+
+func TestPingStopsAtDefaultLimit(t *testing.T) {
+	rts := make([]transport.RoundTripper, defaultLimit+1)
+	for i := range rts {
+		rts[i] = &fakeRT{}
+	}
+	rr := newRoundRobin(rts...)
+	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(defaultLimit + 1), nil }
+	rr.dial = func(context.Context) (transport.RoundTripper, error) {
+		t.Fatal("dialed beyond defaultLimit")
+		return nil, nil
+	}
+	if err := rr.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if got := len(rr.cc); got != defaultLimit {
+		t.Errorf("pool holds %d backends, want %d", got, defaultLimit)
+	}
+}
+
+func TestPingDialsUpToResolvedCount(t *testing.T) {
 	dials := 0
 	rr := newRoundRobin()
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(3), nil }
@@ -136,44 +159,40 @@ func TestPingDialsUpToTheResolvedCount(t *testing.T) {
 	if err := rr.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	if dials != 3 {
-		t.Errorf("dialed %d times, want 3", dials)
-	}
-	if got := len(rr.rts); got != 3 {
-		t.Errorf("pool holds %d backends, want 3", got)
+	if dials != 3 || len(rr.cc) != 3 {
+		t.Errorf("dials/pool = %d/%d, want 3/3", dials, len(rr.cc))
 	}
 }
 
-// TestPingToleratesAFailedDial covers a replacement that cannot connect: the
-// pool stays short instead of failing the pass.
-func TestPingToleratesAFailedDial(t *testing.T) {
+func TestPingToleratesFailedDial(t *testing.T) {
 	rr := newRoundRobin()
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(2), nil }
 	rr.dial = func(context.Context) (transport.RoundTripper, error) { return nil, errors.New("boom") }
 	if err := rr.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	if got := len(rr.rts); got != 0 {
+	if got := len(rr.cc); got != 0 {
 		t.Errorf("pool holds %d backends, want none", got)
 	}
 }
 
-// TestPingReportsAResolveFailure covers the one failure Ping does report: without
-// addresses there is nothing to keep or dial.
-func TestPingReportsAResolveFailure(t *testing.T) {
+func TestPingResolveFailurePreservesPool(t *testing.T) {
 	boom := errors.New("dns")
-	rr := newRoundRobin()
+	existing := &fakeRT{}
+	rr := newRoundRobin(existing)
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return nil, boom }
 	if err := rr.Ping(context.Background()); !errors.Is(err, boom) {
 		t.Errorf("err = %v, want %v", err, boom)
 	}
+	if len(rr.cc) != 1 || rr.cc[0] != existing || existing.pings != 0 {
+		t.Errorf("pool/pings = %v/%d, want unchanged", rr.cc, existing.pings)
+	}
 }
 
-// TestCloseCancelsTheKeepaliveLoop covers teardown: Close cancels the balancer
-// context, which is what ends the loop.
-func TestCloseCancelsTheKeepaliveLoop(t *testing.T) {
+func TestCloseCancelsWithoutDrainingBackends(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	rr := newRoundRobin()
+	backend := &fakeRT{}
+	rr := newRoundRobin(backend)
 	rr.cancel = cancel
 	if err := rr.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -183,32 +202,40 @@ func TestCloseCancelsTheKeepaliveLoop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Close did not cancel the balancer context")
 	}
+	if len(rr.cc) != 1 || backend.closes != 0 {
+		t.Errorf("pool/backend closes = %d/%d, want 1/0", len(rr.cc), backend.closes)
+	}
 	if err := rr.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
 }
 
-// TestBuildPingsBeforeReturning covers construction: the builder runs one
-// health pass before handing the picker out, so a caller never gets a picker
-// that has never reached a backend.
+func TestKeepaliveStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rr := newRoundRobin()
+	if err := rr.Keepalive(ctx); status.Code(err) != codes.Canceled {
+		t.Errorf("Keepalive error = %v, want Canceled", err)
+	}
+}
+
 func TestBuildPingsBeforeReturning(t *testing.T) {
+	backend := &fakeRT{}
 	b := &rrBuilder{
 		resolve: func(context.Context) ([]resolver.Address, error) { return resolved(1), nil },
-		dial:    func(context.Context) (transport.RoundTripper, error) { return &fakeRT{}, nil },
+		dial:    func(context.Context) (transport.RoundTripper, error) { return backend, nil },
 	}
 	p, err := b.Build(context.Background(), "test")
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	if _, err := p.Pick(context.Background(), PickInfo{}); err != nil {
 		t.Errorf("Pick after Build: %v", err)
 	}
 }
 
-// TestBuildFailsOnTheFirstPing covers an unreachable endpoint at construction:
-// the error is returned and the balancer context is canceled.
-func TestBuildFailsOnTheFirstPing(t *testing.T) {
+func TestBuildFailsOnFirstResolve(t *testing.T) {
 	boom := errors.New("no dns")
 	b := &rrBuilder{
 		resolve: func(context.Context) ([]resolver.Address, error) { return nil, boom },

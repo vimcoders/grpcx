@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 
@@ -22,13 +23,11 @@ type ServerOption func(c *ServerOptions)
 
 // ServerOptions holds registered services, unary and reserved stream
 // interceptors, and transport Options. Services are dispatched in registration
-// order. DefaultServerOptions installs the built-in proto codec first and custom
-// codecs append after it; first-match lookup therefore keeps encoding.Name on
-// the built-in entry while making other content-subtypes available.
+// order. No application or health service is installed implicitly.
 //
 // Dispatch currently handles unary Methods only. streamInt is reserved and never
-// invoked. Request headers always use defaultCodec; body and reply-header codecs
-// are resolved through Options.
+// invoked. Request headers and body payloads use the process-wide encoding
+// registry, with the built-in protobuf codec as the lookup fallback.
 type ServerOptions struct {
 	Options
 	desc      []desc
@@ -36,11 +35,10 @@ type ServerOptions struct {
 	streamInt grpc.StreamServerInterceptor
 }
 
-// DefaultServerOptions returns independent default transport options,
-// pass-through unary and stream interceptors and the built-in health service.
-// Application services are added by RegisterService. The stream interceptor is
-// reserved and current dispatch never calls it. The built-in proto codec comes
-// from DefaultOptions before caller codecs are appended.
+// DefaultServerOptions returns independent transport defaults and pass-through
+// unary and stream interceptors. Application services, including health when
+// wanted, are added explicitly by RegisterService. The stream interceptor is
+// reserved and current dispatch never calls it.
 func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	st := ServerOptions{
 		Options: DefaultOptions(),
@@ -54,7 +52,6 @@ func DefaultServerOptions(opts ...ServerOption) ServerOptions {
 	for _, v := range opts {
 		v(&st)
 	}
-	st.RegisterService(&api.HealthService_ServiceDesc, &defaultHealthHandler{})
 	return st
 }
 
@@ -67,11 +64,10 @@ func UnaryServerInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOptio
 	}
 }
 
-// WithServerCodec appends an unpooled body codec. Empty request subtypes
-// normalize to encoding.Name and replies reuse the normalized name. The built-in
-// proto entry is already first in DefaultOptions, so a custom codec named proto
-// stays shadowed for both bodies and reply headers. Request headers always use
-// the built-in defaultCodec independently of this registry.
+// WithServerCodec publishes an unpooled V1 adapter in the process-wide registry
+// under its lowercased name. A same-name registration replaces the previous
+// entry, including proto. Empty request subtypes normalize to encoding.Name;
+// request headers and bodies resolve through the same registry.
 func WithServerCodec(c encoding.Codec) ServerOption {
 	return func(so *ServerOptions) {
 		WithCodec(c)(&so.Options)
@@ -109,18 +105,17 @@ func WithServerTimeout(d time.Duration) ServerOption {
 }
 
 // Handle serves one connection through the framing channel and per-connection
-// interceptor. Its dispatch table contains the services already accumulated in
-// so.desc, including the health service installed by DefaultServerOptions. The
-// channel uses readTimeout and writeTimeout; body codecs come from Options.
+// interceptor. Its dispatch table contains only explicitly registered services.
+// The channel uses readTimeout and writeTimeout; header and body codecs come
+// from the process-wide registry.
 //
 // One call at a time is by design: the wire is a single length-prefixed frame
 // stream per connection, so reads cannot run in parallel without risking a
 // frame boundary. Concurrency comes from connections instead — the K8s Service
 // in front of the pods fans requests out across them.
 func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
-	// Request headers always use the built-in protobuf codec, independently of
-	// the registry. Body and reply-header codecs are resolved later through
-	// ServerOptions and sender.
+	// Resolve the request-header codec from the process-wide registry when the
+	// connection starts. Bodies use the subtype named by each request.
 	ch := newChannel(c, WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
@@ -129,6 +124,7 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 		Sender:  ch,
 		Options: so.Options,
 		desc:    so.desc,
+		CodecV2: encoding.GetCodec(encoding.Name),
 	}
 	for {
 		select {
@@ -164,6 +160,7 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 type interceptor struct {
 	Options
 	Sender
+	encoding.CodecV2
 	desc []desc
 	// streams map[uint32]AwakeCloser
 }
@@ -173,14 +170,12 @@ type interceptor struct {
 // unknown services and methods, including stream methods, are answered with
 // codes.Unimplemented.
 //
-// Codec is the request-header decoder installed by ServerOptions.Handle,
-// currently always the built-in defaultCodec. Body lookup occurs in desc.Handle
-// through the registry. Success and handler failure are returned as response
+// Codec is resolved from the process-wide registry under encoding.Name when the
+// connection starts. Body lookup uses the request subtype, with unknown names
+// falling back to protobuf. Success and handler failure are returned as response
 // options and sent as a header/Empty-or-reply pair; sender errors propagate to
-// ServerOptions.Handle. An unknown body subtype is marked InvalidArgument by the
-// handler, but the reply preserves that subtype: sender's body-codec lookup then
-// fails with Unimplemented before writing a response. A body that fails to decode
-// is a plain handler error and becomes codes.Unknown on the wire.
+// ServerOptions.Handle. A body that fails to decode is a plain handler error and
+// becomes codes.Unknown on the wire.
 func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver) error {
 	h, err := recv.Recv()
 	if err != nil {
@@ -198,14 +193,15 @@ func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver) er
 // Handle decodes an already received header and dispatches its body by service
 // and method. The buffers are borrowed: interceptor retains ownership and frees
 // them after Handle returns.
-func (interceptor *interceptor) Handle(ctx context.Context, h, b Buffer) error {
+func (interceptor *interceptor) Handle(ctx context.Context, h, b mem.Buffer) error {
 	var opts api.CallOptions
-	if err := Unmarshal(h, &opts); err != nil {
+	if err := interceptor.Unmarshal(h, &opts); err != nil {
 		return err
 	}
 	s := sender{
 		Options: interceptor.Options,
 		Sender:  interceptor.Sender,
+		CodecV2: interceptor.CodecV2,
 	}
 	_, n := path.Split(path.Dir(opts.FullMethodName))
 	for i := range interceptor.desc {
@@ -244,7 +240,7 @@ type desc struct {
 // Handle executes the first unary method whose bare name matches opts. The body
 // is borrowed and is not freed here. Handler failures become an Empty reply plus
 // response status options; only unexpected processing failures return a Go error.
-func (sd desc) Handle(ctx context.Context, b Buffer, opts *api.CallOptions) (any, CallOption, error) {
+func (sd desc) Handle(ctx context.Context, b mem.Buffer, opts *api.CallOptions) (any, CallOption, error) {
 	// The reply header carries the request's stream id and content-subtype: the id
 	// puts the answer on the stream that asked, and the subtype lets the peer decode
 	// the body with the entry it chose. Code and Desc are left for a status this
@@ -264,16 +260,15 @@ func (sd desc) Handle(ctx context.Context, b Buffer, opts *api.CallOptions) (any
 	timeout := min(cmp.Or(time.Duration(opts.Timeout)*time.Millisecond, sd.timeout, defaultTimeout), defaultTimeout)
 	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
 	defer cancel()
-	// encodingName already replaces an empty subtype with encoding.Name. A miss
-	// becomes InvalidArgument in the reply options and the payload is freed. The
-	// dispatcher still cannot send that reply with the same unknown subtype.
+	// An empty subtype resolves to encoding.Name. Lookup falls back to protobuf
+	// for unknown names, so decoding remains symmetric with sender.send.
 	_, method := path.Split(opts.FullMethodName)
 	for _, v := range sd.methods {
 		if v.MethodName != method {
 			continue
 		}
 		dec := func(in any) error {
-			codec := GetCodec(encodingName)
+			codec := encoding.GetCodec(encodingName)
 			return codec.Unmarshal(b, in)
 		}
 		reply, err := v.Handler(sd.srv, timeoutCtx, dec, sd.unaryInt)

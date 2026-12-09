@@ -16,7 +16,7 @@ import (
 
 // The router must satisfy the interface its routes are built from without
 // relying on its nil embedded connection.
-var _ grpcx.ClientConnInterface = (*Client)(nil)
+var _ grpcx.RoundTripper = (*Client)(nil)
 
 // fakeConn records what the router hands it and returns whatever the test
 // configured.
@@ -68,7 +68,7 @@ func service(name string, methods ...string) *grpc.ServiceDesc {
 }
 
 // route converts a gRPC descriptor to the router's current private route form.
-func route(sd *grpc.ServiceDesc, conn grpcx.ClientConnInterface) desc {
+func route(sd *grpc.ServiceDesc, conn grpcx.RoundTripper) desc {
 	d := desc{name: sd.ServiceName, cc: conn}
 	for _, method := range sd.Methods {
 		d.methods = append(d.methods, method.MethodName)

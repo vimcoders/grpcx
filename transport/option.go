@@ -105,25 +105,18 @@ func WithWriteTimeout(d time.Duration) Option {
 	}
 }
 
-// WithCodec registers c as another entry in the options' codec registry, keyed
-// by c.Name(), and stores it exactly as given, nil included: there is no nil
-// check, and a nil c panics the moment a value reaches it through the nil
-// interface.
-//
-// A registered entry is always unpooled: RegisterCodec wraps it in emptyCodec.
-// DefaultOptions installs the pooled built-in proto codec before options run.
-// GetCodec returns the first match, so later entries with another name extend
-// the registry, while another entry named encoding.Name remains shadowed by the
-// built-in codec rather than replacing it.
+// WithCodec registers c in the process-wide encoding registry when the option
+// is applied. The registry key is c.Name() lowercased, and a same-name
+// registration replaces the previous entry, including the built-in proto entry.
+// The resulting V1 adapter is unpooled. A nil codec panics when Name is read.
 func WithCodec(c encoding.Codec) Option {
 	return func(t *Options) {
-		t.RegisterCodec(&emptyCodec{Codec: c})
+		t.RegisterCodec(c)
 	}
 }
 
-// Options holds transport configuration and an ordered codec registry.
-// DefaultOptions installs the built-in proto codec first; RegisterCodec appends
-// custom entries, and GetCodec returns the first exact content-subtype match.
+// Options holds per-transport timeout and stream-limit configuration. Codec
+// registration and lookup are delegated to the process-wide encoding registry.
 type Options struct {
 	maxStreams   uint32
 	timeout      time.Duration
@@ -145,16 +138,20 @@ func (o *Options) Timeout() time.Duration {
 	return o.timeout
 }
 
-func (o *Options) RegisterCodec(c Codec) {
-	RegisterCodec(c)
+// RegisterCodec publishes c in the process-wide registry through its V1
+// adapter. It has no per-Options state.
+func (o *Options) RegisterCodec(c encoding.Codec) {
+	encoding.RegisterCodecV1(c)
 }
 
-func (o *Options) GetCodec(contentSubtype string) Codec {
-	return GetCodec(contentSubtype)
+// GetCodec resolves contentSubtype in the process-wide registry. Unknown and
+// empty names fall back to the built-in protobuf codec.
+func (o *Options) GetCodec(contentSubtype string) encoding.CodecV2 {
+	return encoding.GetCodec(contentSubtype)
 }
 
-// DefaultOptions returns the transport configuration with every field set to
-// its package default.
+// DefaultOptions returns independent transport defaults. Codec registration is
+// process-wide and is not initialized here.
 func DefaultOptions() Options {
 	opt := Options{
 		timeout:      defaultTimeout,
@@ -173,6 +170,7 @@ func DefaultOptions() Options {
 type sender struct {
 	Options
 	Sender
+	encoding.CodecV2
 }
 
 // send writes m as two frames: the call options as the header, then m as the
@@ -182,10 +180,10 @@ type sender struct {
 // named by the merged options. Both frames are freed when send returns. The
 // stream id travels inside opts; a zero id there leaves the frame unroutable.
 //
-// A header that names a subtype this registry does not hold fails with
-// Unimplemented. Callers normally fill the subtype first: RoundTrip and
-// createStream use encoding.Name, while desc.unary normalizes an empty request
-// subtype before constructing its reply options.
+// An empty or unknown subtype resolves to the built-in protobuf fallback.
+// Callers normally fill the subtype first: RoundTrip and createStream use
+// encoding.Name, while desc.Handle normalizes an empty request subtype before
+// constructing its reply options.
 //
 // m must be a value the body codec accepts. Nil is not one: the built-in entry
 // answers Unimplemented for it, again with nothing written.
@@ -198,7 +196,7 @@ func (s sender) send(m any, opts ...CallOption) error {
 	for _, v := range opts {
 		v.apply(&opt)
 	}
-	h, err := Marshal(&opt)
+	h, err := s.Marshal(&opt)
 	if err != nil {
 		return err
 	}

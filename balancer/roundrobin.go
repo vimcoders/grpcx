@@ -11,6 +11,7 @@ import (
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/status"
 	"github.com/vimcoders/grpcx/transport"
+	"google.golang.org/grpc/codes"
 
 	"github.com/vimcoders/grpcx/resolver"
 )
@@ -37,7 +38,6 @@ func (b *rrBuilder) Build(ctx context.Context, endpoint string, opts ...transpor
 		dial:    b.dial,
 		resolve: b.resolve,
 		cancel:  cancel,
-		limit:   defaultLimit,
 	}
 	go func() {
 		// The keepalive loop ends with the balancer's context, so only an
@@ -45,12 +45,6 @@ func (b *rrBuilder) Build(ctx context.Context, endpoint string, opts ...transpor
 		if err := x.Keepalive(childCtx, opts...); err != nil {
 			slog.Debug("balancer: keepalive exited", "endpoint", endpoint, "error", err)
 		}
-		x.Lock()
-		defer x.Unlock()
-		// Emptying the pool is enough: each connection is closed by its own
-		// receive loop on the read deadline, so nothing here tears them down.
-		x.limit = 0
-		x.rts = x.rts[:0]
 	}()
 	if err := x.Ping(ctx); err != nil {
 		cancel()
@@ -62,12 +56,11 @@ func (b *rrBuilder) Build(ctx context.Context, endpoint string, opts ...transpor
 
 // RoundRobin is a round robin balancer.
 type RoundRobin struct {
-	rts     []transport.RoundTripper
+	cc      []transport.RoundTripper
 	step    atomic.Uint32
 	dial    func(context.Context) (transport.RoundTripper, error)
 	resolve func(context.Context) ([]resolver.Address, error)
 	cancel  context.CancelFunc // Cancelled on close.
-	limit   int
 	sync.RWMutex
 }
 
@@ -75,22 +68,11 @@ type RoundRobin struct {
 func (rr *RoundRobin) Pick(_ context.Context, _ PickInfo) (transport.RoundTripper, error) {
 	rr.RLock()
 	defer rr.RUnlock()
-	rts := rr.rts
-	if len(rts) == 0 {
+	if len(rr.cc) == 0 {
 		return nil, status.Unavailable.Err()
 	}
-	idx := rr.step.Add(defaultStep) % uint32(len(rts))
-	return rts[idx], nil
-}
-
-// Limit returns the maximum number of backend connections the pool may hold.
-// Build installs defaultLimit and the keepalive loop zeroes it when it exits, so
-// a zero limit means the pool admits no backend: Ping drops what is left and
-// dials nothing.
-func (rr *RoundRobin) Limit() int {
-	rr.RLock()
-	defer rr.RUnlock()
-	return rr.limit
+	idx := rr.step.Add(defaultStep) % uint32(len(rr.cc))
+	return rr.cc[idx], nil
 }
 
 // DialContext builds a round robin balancer for endpoint: it resolves the
@@ -151,61 +133,57 @@ func (rr *RoundRobin) Keepalive(ctx context.Context, opts ...transport.Option) e
 	}
 }
 
-// Ping re-resolves the endpoint, drops round trippers that no longer answer,
-// dials replacements up to the number of pods the endpoint resolves to, and
-// replaces the pool with what survived. Only a failed resolve is reported: a
-// backend that fails its ping is dropped from the pool and replaced rather than
-// returned as an error, and a failed replacement dial leaves the pool short of
-// the resolved count instead of failing the pass. Ping never closes a
-// connection: a dropped backend's receive loop closes it when the read deadline
-// fires. It is the periodic health pass behind Keepalive.
+// Ping re-resolves the endpoint, retains up to the resolved backend count,
+// dials replacements for any shortfall, and publishes the resulting pool. A
+// backend is retained when its health RPC succeeds or reports Unimplemented;
+// other errors drop it. Failed replacement dials leave the pool short without
+// failing the pass. Only resolver errors are returned. Dropped connections are
+// not closed here; their own receive loops retain ownership of their lifetime.
 func (rr *RoundRobin) Ping(ctx context.Context) error {
 	ips, err := rr.resolve(ctx)
 	if err != nil {
 		return err
 	}
-	limit := rr.Limit()
-	var rts []transport.RoundTripper
-	// Keep every round tripper that answers and still fits both under the
-	// number of resolved addresses and under the limit. A backend whose ping
-	// fails, and a surplus one that no longer fits, are both only dropped here:
-	// their own receive loop closes the connection when the read deadline fires.
-	for _, rt := range rr.clone() {
-		pingClient := api.NewHealthServiceClient(rt)
-		if _, err := pingClient.Ping(ctx, &api.PingRequest{}); err != nil {
+	var ncc []transport.RoundTripper
+	limit := min(len(ips), defaultLimit)
+	// Keep every healthy or health-unaware backend within both the resolved
+	// address count and defaultLimit. Unimplemented does not evict a backend;
+	// other ping errors and surplus entries are dropped without being closed.
+	for _, cc := range rr.clone() {
+		pingClient := api.NewHealthServiceClient(cc)
+		if _, err := pingClient.Ping(ctx, &api.PingRequest{}); err != nil && status.Code(err) != codes.Unimplemented {
 			continue
 		}
-		if len(rts) >= len(ips) || len(rts) >= limit {
+		if len(ncc) >= limit {
 			continue
 		}
-		rts = append(rts, rt)
+		ncc = append(ncc, cc)
 	}
 	// Create new round trippers for any new addresses.
-	for i := len(rts); i < len(ips) && i < limit; i++ {
+	for i := len(ncc); i < len(ips) && i < limit; i++ {
 		rt, err := rr.dial(ctx)
 		if err != nil {
 			continue
 		}
-		rts = append(rts, rt)
+		ncc = append(ncc, rt)
 	}
 	rr.Lock()
 	defer rr.Unlock()
 	// Update the round tripper list.
-	rr.rts = rts
+	rr.cc = ncc
 	return nil
 }
 
 func (rr *RoundRobin) clone() []transport.RoundTripper {
 	rr.RLock()
 	defer rr.RUnlock()
-	return append([]transport.RoundTripper{}, rr.rts...)
+	return append([]transport.RoundTripper{}, rr.cc...)
 }
 
-// Close stops the balancer by cancelling its context. It does not close the
-// backend round trippers: after the keepalive loop returns the pool is emptied
-// and the limit is zeroed, and every connection is left to its own receive loop,
-// which closes it once its read deadline (defaultReadTimeout) fires. Close is
-// safe to call more than once, and returns nil either way.
+// Close stops the balancer's keepalive loop by cancelling its context. It does
+// not close or remove backend round trippers: their own receive loops continue
+// until their connections end. Close is safe to call more than once and always
+// returns nil.
 func (rr *RoundRobin) Close() error {
 	if rr.cancel != nil {
 		rr.cancel()

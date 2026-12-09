@@ -1,0 +1,228 @@
+package encoding
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
+	"github.com/vimcoders/grpcx/status"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+)
+
+// testCodecV1 records calls and supplies deterministic byte-slice transformations.
+type testCodecV1 struct {
+	name      string
+	marshal   func(any) ([]byte, error)
+	unmarshal func([]byte, any) error
+}
+
+func (c testCodecV1) Name() string { return c.name }
+func (c testCodecV1) Marshal(v any) ([]byte, error) {
+	if c.marshal != nil {
+		return c.marshal(v)
+	}
+	return []byte(v.(string)), nil
+}
+func (c testCodecV1) Unmarshal(p []byte, v any) error {
+	if c.unmarshal != nil {
+		return c.unmarshal(p, v)
+	}
+	*(v.(*string)) = string(p)
+	return nil
+}
+
+// testCodecV2 makes registrations distinguishable without changing protobuf.
+type testCodecV2 struct{ name string }
+
+func (c *testCodecV2) Name() string { return c.name }
+func (c *testCodecV2) Marshal(v any) (mem.Buffer, error) {
+	b := mem.GetBuf(len(v.(string)))
+	copy(b.ReadOnlyData(), v.(string))
+	return b, nil
+}
+func (c *testCodecV2) Unmarshal(b mem.Buffer, v any) error {
+	*(v.(*string)) = string(b.ReadOnlyData())
+	return nil
+}
+
+// preserveRegistry restores only keys a test touches, leaving unrelated global
+// registrations intact. Registry tests never run in parallel by design.
+func preserveRegistry(t *testing.T, names ...string) {
+	t.Helper()
+	type entry struct {
+		codec CodecV2
+		ok    bool
+	}
+	saved := make(map[string]entry, len(names))
+	for _, name := range names {
+		saved[name] = entry{codec: registeredCodecs[name], ok: registeredCodecs[name] != nil}
+	}
+	t.Cleanup(func() {
+		for _, name := range names {
+			if saved[name].ok {
+				registeredCodecs[name] = saved[name].codec
+			} else {
+				delete(registeredCodecs, name)
+			}
+		}
+	})
+}
+
+func TestStdCodecRoundTripsProtobuf(t *testing.T) {
+	for _, codec := range []Codec{stdCodec{}} {
+		if got := codec.Name(); got != Name {
+			t.Fatalf("Name = %q, want %q", got, Name)
+		}
+		wire, err := codec.Marshal(&api.EchoRequest{Message: "v1"})
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		var out api.EchoRequest
+		if err := codec.Unmarshal(wire, &out); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if out.Message != "v1" {
+			t.Errorf("Message = %q, want v1", out.Message)
+		}
+		if status.Code(codec.Unmarshal(nil, new(string))) != codes.Unimplemented {
+			t.Error("non-protobuf Unmarshal did not return Unimplemented")
+		}
+		if _, err := codec.Marshal("not protobuf"); status.Code(err) != codes.Unimplemented {
+			t.Errorf("non-protobuf Marshal code = %v, want Unimplemented", status.Code(err))
+		}
+	}
+}
+
+func TestDefaultCodecV2RoundTripsPooledProtobuf(t *testing.T) {
+	codec := GetCodec("not-registered")
+	if _, ok := codec.(*stdCodecV2); !ok {
+		t.Fatalf("unknown lookup returned %T, want built-in protobuf fallback", codec)
+	}
+	if got := codec.Name(); got != Name {
+		t.Errorf("fallback Name = %q, want %q", got, Name)
+	}
+	b, err := codec.Marshal(&api.EchoRequest{Message: "v2"})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if b == nil {
+		t.Fatal("Marshal returned a nil buffer")
+	}
+	defer b.Free()
+	want, err := proto.Marshal(&api.EchoRequest{Message: "v2"})
+	if err != nil {
+		t.Fatalf("reference Marshal: %v", err)
+	}
+	if got := b.ReadOnlyData(); !proto.Equal(&api.EchoRequest{Message: "v2"}, mustEcho(t, got)) || len(got) != len(want) {
+		t.Errorf("wire bytes = %v, want protobuf encoding %v", got, want)
+	}
+	var out api.EchoRequest
+	if err := codec.Unmarshal(b, &out); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if out.Message != "v2" {
+		t.Errorf("Message = %q, want v2", out.Message)
+	}
+	if _, err := codec.Marshal(struct{}{}); status.Code(err) != codes.Unimplemented {
+		t.Errorf("non-protobuf Marshal code = %v, want Unimplemented", status.Code(err))
+	}
+	if err := codec.Unmarshal(b, new(string)); status.Code(err) != codes.Unimplemented {
+		t.Errorf("non-protobuf Unmarshal code = %v, want Unimplemented", status.Code(err))
+	}
+}
+
+func mustEcho(t *testing.T, wire []byte) *api.EchoRequest {
+	t.Helper()
+	var out api.EchoRequest
+	if err := proto.Unmarshal(wire, &out); err != nil {
+		t.Fatalf("decode protobuf: %v", err)
+	}
+	return &out
+}
+
+func TestRegisterCodecV2LowercasesAndReplaces(t *testing.T) {
+	preserveRegistry(t, "custom-v2")
+	first := &testCodecV2{name: "Custom-V2"}
+	second := &testCodecV2{name: "CUSTOM-V2"}
+	RegisterCodecV2(first)
+	RegisterCodecV2(second)
+	if got := GetCodec("custom-v2"); got != second {
+		t.Errorf("lookup returned %p, want replacement %p", got, second)
+	}
+	if got := GetCodec("CUSTOM-V2"); got == second {
+		t.Error("lookup unexpectedly lowercased its argument")
+	}
+	b, err := GetCodec("custom-v2").Marshal("payload")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var out string
+	if err := second.Unmarshal(b, &out); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	b.Free()
+	if out != "payload" {
+		t.Errorf("round trip = %q, want payload", out)
+	}
+}
+
+func TestRegisterCodecV1AdaptsBytesAndOwnership(t *testing.T) {
+	preserveRegistry(t, "custom-v1")
+	RegisterCodecV1(testCodecV1{name: "Custom-V1"})
+	codec := GetCodec("custom-v1")
+	adapter, ok := codec.(*stdCodecV1)
+	if !ok {
+		t.Fatalf("registered codec is %T, want *stdCodecV1", codec)
+	}
+	b, err := adapter.Marshal("payload")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if got := string(b.ReadOnlyData()); got != "payload" {
+		t.Errorf("payload = %q, want payload", got)
+	}
+	b.Free()
+	var out string
+	if err := adapter.Unmarshal(b, &out); err != nil {
+		t.Fatalf("Unmarshal after no-op Free: %v", err)
+	}
+	if out != "payload" {
+		t.Errorf("round trip = %q, want payload", out)
+	}
+}
+
+func TestStdCodecV1PropagatesErrorsWithoutBuffer(t *testing.T) {
+	boom := errors.New("boom")
+	codec := stdCodecV1{Codec: testCodecV1{
+		name:    "errors",
+		marshal: func(any) ([]byte, error) { return nil, boom },
+	}}
+	b, err := codec.Marshal("x")
+	if !errors.Is(err, boom) {
+		t.Errorf("Marshal error = %v, want boom", err)
+	}
+	if b != nil {
+		t.Error("failed Marshal returned a buffer")
+	}
+}
+
+func TestRegistrationRejectsNilByPanicking(t *testing.T) {
+	t.Run("v1", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Error("RegisterCodecV1(nil) did not panic")
+			}
+		}()
+		RegisterCodecV1(nil)
+	})
+	t.Run("v2", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Error("RegisterCodecV2(nil) did not panic")
+			}
+		}()
+		RegisterCodecV2(nil)
+	})
+}

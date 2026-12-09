@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 
@@ -35,10 +36,9 @@ import (
 )
 
 // client is the RoundTripper implementation: it owns the connection, the RPC
-// table and the receive loop. DefaultOptions installs the built-in proto codec
-// before caller options append their entries, and GetCodec returns the first
-// match. Invoke, RoundTrip and Handle therefore consistently use the built-in
-// entry under encoding.Name for protobuf bodies and call headers.
+// table and the receive loop. Its embedded CodecV2 resolves under encoding.Name
+// when the client is constructed; body lookup by streams uses the process-wide
+// registry.
 //
 // streams, unaryID and streamID are guarded by the embedded RWMutex. Unary RPCs
 // allocate odd ids and client streams allocate even ids from independent
@@ -49,6 +49,7 @@ type client struct {
 	Options
 	RoundTripper
 	SendCloser
+	encoding.CodecV2
 	streams map[uint32]AwakeCloser
 	// unaryID starts at 1 and streamID at 2; each advances by two after every
 	// allocation, keeping unary and non-server-streaming RPC ids disjoint.
@@ -69,8 +70,8 @@ func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 // stored server-style handler fallback and does not bound dialing or client RPCs.
 //
 // opts are applied twice: once inside newChannel for the connection and once to
-// the client's own Options. DefaultOptions has already installed the built-in
-// proto codec, so appended caller entries cannot replace that first match.
+// the client's own Options. WithCodec writes the process-wide registry, so a
+// same-name registration replaces the previous entry for all transports.
 //
 // The receive loop runs under context.WithoutCancel(ctx): the dialing context
 // stops governing the connection once DialContext returns, and Close is what
@@ -94,6 +95,7 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 		streams:    make(map[uint32]AwakeCloser),
 		unaryID:    1,
 		streamID:   2,
+		CodecV2:    encoding.GetCodec(encoding.Name),
 	}
 	go func() {
 		if err := rt.Handle(context.WithoutCancel(ctx), ch); err != nil {
@@ -111,9 +113,8 @@ func (c *client) Handle(ctx context.Context, recv Recver) error {
 	// The receive loop owns the connection; a close error here has nobody left
 	// to report to, and the loop's own error is what it returns.
 	//
-	// Resolve the reply-header codec once. DefaultOptions placed the built-in
-	// protobuf entry first under encoding.Name, so appended caller codecs do not
-	// change the header format.
+	// Resolve the reply-header codec once from the process-wide registry. A
+	// same-name custom registration may replace the built-in protobuf codec.
 	defer func() { _ = c.Close() }()
 	for {
 		select {
@@ -137,7 +138,7 @@ func (c *client) interceptor(ctx context.Context, recv Recver) error {
 	}
 	defer p.Free()
 	var opts api.CallOptions
-	if err := Unmarshal(p, &opts); err != nil {
+	if err := c.Unmarshal(p, &opts); err != nil {
 		return err
 	}
 	s := c.getStream(opts.StreamID)
@@ -228,7 +229,7 @@ func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientSt
 // encoding.Name; supplied options can set the method, status and body subtype,
 // but cannot replace the id. SendMsg then emits that header and a body encoded
 // with the selected subtype.
-func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientStream, error) {
+func (c *client) createStream(ctx context.Context, method string, opts ...CallOption) (*clientStream, error) {
 	c.Lock()
 	defer c.Unlock()
 	// maxStreams is never zero while the transport is open — WithMaxStreams
@@ -246,8 +247,9 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	in := &api.CallOptions{
-		StreamID:     c.streamID,
-		EncodingName: encoding.Name,
+		FullMethodName: method,
+		StreamID:       c.streamID,
+		EncodingName:   encoding.Name,
 	}
 	if medatas, ok := metadata.GetMetadata(ctx); ok {
 		for k, v := range medatas {
@@ -272,15 +274,13 @@ func (c *client) createStream(ctx context.Context, opts ...CallOption) (*clientS
 // NewStream creates a clientStream unless desc.ServerStreams is true, which is
 // rejected with codes.Unimplemented. desc must be non-nil. The full method name
 // is retained for SendMsg headers; grpc.CallOption values are accepted for
-// interface compatibility and ignored. The returned stream implements Context,
-// SendMsg, RecvMsg, CloseSend, Header and Trailer: Header reports the request
-// metadata and Trailer the last reply's metadata.
+// interface compatibility and ignored. Header reports request metadata and
+// Trailer currently returns empty metadata.
 func (c *client) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
 	if ok := desc.ServerStreams; ok {
 		return nil, status.Unimplemented.Err()
 	}
-	in := CallOptions{FullMethodName: method}
-	return c.createStream(ctx, &in)
+	return c.createStream(ctx, method)
 }
 
 // deleteStream removes the stream from the table so no further frame is
@@ -311,8 +311,7 @@ func (c *client) getStream(sid uint32) AwakeCloser {
 // error the write either completed or closed the connection, so nothing is left
 // pending on a pooled buffer.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
-	codec := c.GetCodec(encoding.Name)
-	b, err := codec.Marshal(req)
+	b, err := c.Marshal(req)
 	if err != nil {
 		return err
 	}
@@ -322,7 +321,7 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 		return err
 	}
 	defer result.Free()
-	if err := codec.Unmarshal(result, reply); err != nil {
+	if err := c.Unmarshal(result, reply); err != nil {
 		return err
 	}
 	return nil
@@ -340,34 +339,30 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 // transport's table and the call would fail. A reply whose code is not OK is
 // freed here and comes back as a status error with that code and description.
 //
-// The header is encoded through the codec registered under encoding.Name and
+// The header is encoded through the codec resolved under encoding.Name and
 // freed on return; by then Send has written it, and a failure to write has
 // closed the connection rather than leaving the frames queued.
-//
-// A registry with no entry under encoding.Name is reported before the call is
-// allocated, so a transport that never registered its built-in codec fails the
-// call instead of writing a header nothing can decode.
-func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
+func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (mem.Buffer, error) {
 	s, err := c.createUnary(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
-	// The half-close is best effort: a failure to send it is already covered by
-	// whatever error the call returns.
+	// CloseSend only unregisters and cancels the completed unary stream; any
+	// cleanup failure is superseded by the result of the call itself.
 	defer func() { _ = s.CloseSend() }()
 	// RoundTrip supplies the built-in content-subtype by default so the peer can
 	// resolve both the request and response body codecs.
 	in := api.CallOptions{FullMethodName: method}
 	s.apply(&in)
-	h, err := Marshal(&in)
+	h, err := c.Marshal(&in)
 	if err != nil {
 		return nil, err
 	}
 	defer h.Free()
-	if err := s.Sender.Send(h.ReadOnlyData(), b); err != nil {
+	if err := s.Send(h.ReadOnlyData(), b); err != nil {
 		return nil, err
 	}
-	reply, err := s.recv()
+	reply, err := s.Recv()
 	if err != nil {
 		return nil, err
 	}

@@ -24,50 +24,13 @@ import (
 	"net"
 	"time"
 
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/status"
-	"google.golang.org/grpc/mem"
 )
 
-// defaultBuffer is a frame payload backed by the buffers pool. Free returns it
-// to the pool and must be called exactly once; it is a value type, so the
-// returned Buffer interface holds a copy of the slice header, not a pointer.
-type defaultBuffer []byte
-
-// Free returns the storage to the pool.
-func (e defaultBuffer) Free() {
-	putmbuf(e)
-}
-
-// ReadOnlyData returns the bytes as they are.
-func (e defaultBuffer) ReadOnlyData() []byte {
-	return e
-}
-
-// buffers is the process-wide pool every frame payload is taken from, so a
-// payload is recycled instead of allocated per call. The pool tops out at its
-// largest size class; a frame above that is allocated fresh.
-var buffers = mem.DefaultBufferPool()
-
-// getmbuf returns a buffer whose length is exactly size and whose capacity is
-// at least that much: the pool serves the request from a size class that holds
-// it and cuts the slice back to size, so only the spare capacity is rounded up.
-// A pooled buffer is reused from that class; one that misses the pool is
-// allocated with size as its length, so no caller ever reads past size.
-func getmbuf(size int) defaultBuffer {
-	// we can't use the standard New method on pool because we want to allocate
-	// based on size.
-	return *buffers.Get(size)
-}
-
-// putmbuf returns a buffer obtained from getmbuf to the pool.
-func putmbuf(p []byte) {
-	buffers.Put(&p)
-}
-
 // channel owns one net.Conn: it frames outbound messages and reads inbound
-// frames. Options is embedded, so the channel also carries the codec registry,
-// but nothing here uses it: marshalling belongs to the client and the server
-// handlers, not to the framing layer.
+// frames. Options supplies only connection timeouts here; marshalling belongs
+// to the client and server dispatch layers, not to the framing layer.
 type channel struct {
 	Options
 	net.Conn
@@ -98,7 +61,7 @@ func newChannel(c net.Conn, opts ...Option) *channel {
 // The payload comes from the pool and the caller owns it: Free returns it.
 // A zero-length frame returns an empty Buffer, not nil, so every call has
 // something to free and no caller has to nil-check.
-func (ch *channel) Recv() (Buffer, error) {
+func (ch *channel) Recv() (mem.Buffer, error) {
 	var hrbuf [messageHeaderLength]byte // escapes: ReadFull holds it
 
 	if err := ch.SetReadDeadline(time.Now().Add(ch.readTimeout)); err != nil {
@@ -116,7 +79,7 @@ func (ch *channel) Recv() (Buffer, error) {
 	}
 
 	if h > 0 {
-		p := getmbuf(int(h))
+		p := mem.GetBuf(int(h))
 		if _, err := io.ReadFull(ch.br, p); err != nil {
 			p.Free()
 			return nil, err
@@ -124,7 +87,7 @@ func (ch *channel) Recv() (Buffer, error) {
 		return p, nil
 	}
 
-	return &defaultBuffer{}, nil
+	return &emptyBuffer{}, nil
 }
 
 // Send writes each slice as one frame: a 4-byte length header, then the bytes.
@@ -173,4 +136,17 @@ func (ch *channel) Send(p ...[]byte) error {
 // calls it when the connection ends.
 func (ch *channel) Close() error {
 	return ch.Conn.Close()
+}
+
+// emptyBuffer is a Buffer over bytes the frame pool never owned. Free does
+// nothing, so any encoding.Codec result can be handed out as a Buffer.
+type emptyBuffer []byte
+
+// Free does nothing: these bytes did not come from the buffer pool.
+func (e emptyBuffer) Free() {
+}
+
+// ReadOnlyData returns the underlying bytes as they are.
+func (e emptyBuffer) ReadOnlyData() []byte {
+	return e
 }

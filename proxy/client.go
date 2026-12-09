@@ -30,7 +30,7 @@ type desc struct {
 	name    string
 	methods []string
 	// cc is the backend connection for this route.
-	cc grpcx.ClientConnInterface
+	cc grpcx.RoundTripper
 }
 
 // Client is the router: it holds every route and matches a call against them in

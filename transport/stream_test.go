@@ -3,38 +3,19 @@ package transport
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
+	"github.com/vimcoders/grpcx/mem"
 	"github.com/vimcoders/grpcx/status"
 	"google.golang.org/grpc/codes"
 )
 
-// newTestClientStream builds the unified RPC state used by unary and streaming tests.
-func newTestClientStream() (*clientStream, *recordingSender, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
-	recorder := &recordingSender{}
-	header := &api.CallOptions{
-		StreamID:       2,
-		FullMethodName: "/api.EchoService/Upload",
-		EncodingName:   encoding.Name,
-		Metadatas:      []string{"request-key", "request-value"},
-	}
-	s := &clientStream{
-		CallOption: WithCallOptions(header),
-		Options:    DefaultOptions(),
-		Sender:     recorder,
-		ctx:        ctx,
-		cancel:     cancel,
-		c:          make(chan *reply, 1),
-	}
-	return s, recorder, cancel
-}
-
-// TestClientStreamSendMsgWritesRetainedHeader verifies method, id and body encoding.
 func TestClientStreamSendMsgWritesRetainedHeader(t *testing.T) {
-	s, recorder, cancel := newTestClientStream()
+	s, recorder, cancel := newTestClientStream(context.Background())
 	defer cancel()
 	if err := s.SendMsg(&api.EchoRequest{Message: "chunk"}); err != nil {
 		t.Fatalf("SendMsg: %v", err)
@@ -43,12 +24,9 @@ func TestClientStreamSendMsgWritesRetainedHeader(t *testing.T) {
 	if len(frames) != 2 {
 		t.Fatalf("SendMsg wrote %d frames, want 2", len(frames))
 	}
-	header := &api.CallOptions{}
+	header := decodeCallOptions(t, frames[0])
 	request := &api.EchoRequest{}
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(frames[0]), header); err != nil {
-		t.Fatalf("decode header: %v", err)
-	}
-	if err := (&defaultCodec{}).Unmarshal(emptyBuffer(frames[1]), request); err != nil {
+	if err := encoding.GetCodec(encoding.Name).Unmarshal(newTestBuffer(frames[1]), request); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
 	if header.StreamID != 2 || header.FullMethodName != "/api.EchoService/Upload" || request.Message != "chunk" {
@@ -56,97 +34,118 @@ func TestClientStreamSendMsgWritesRetainedHeader(t *testing.T) {
 	}
 }
 
-// TestClientStreamAwakeRecvAndMetadata covers delivery, status, decode, payload
-// release and the distinct Header/Trailer metadata sources.
 func TestClientStreamAwakeRecvAndMetadata(t *testing.T) {
-	s, _, cancel := newTestClientStream()
+	s, _, cancel := newTestClientStream(context.Background())
 	defer cancel()
 	header, err := s.Header()
-	if err != nil || header.Get("request-key")[0] != "request-value" {
+	if err != nil || len(header.Get("request-key")) != 1 || header.Get("request-key")[0] != "request-value" {
 		t.Errorf("Header = %v, %v", header, err)
 	}
 	payload := testMessageBuffer(t, &api.EchoResponse{Message: "received"})
-	option := WithCallOptions(&api.CallOptions{Code: uint32(codes.OK), Metadatas: []string{"reply-key", "reply-value"}})
-	if err := s.Awake(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, option); err != nil {
+	option := WithCallOptions(&api.CallOptions{
+		Code: uint32(codes.OK), Metadatas: []string{"reply-key", "reply-value"},
+	})
+	if err := s.Awake(context.Background(), &sliceRecver{buffers: []mem.Buffer{payload}}, option); err != nil {
 		t.Fatalf("Awake: %v", err)
 	}
 	response := &api.EchoResponse{}
 	if err := s.RecvMsg(response); err != nil {
 		t.Fatalf("RecvMsg: %v", err)
 	}
-	if response.Message != "received" || payload.freed != 1 {
-		t.Errorf("response/payload frees = %q/%d", response.Message, payload.freed)
+	if response.Message != "received" || payload.freed.Load() != 1 {
+		t.Errorf("response/payload frees = %q/%d", response.Message, payload.freed.Load())
 	}
-	if got := s.Trailer().Get("reply-key"); len(got) != 1 || got[0] != "reply-value" {
-		t.Errorf("Trailer = %v", s.Trailer())
+	if got := s.Trailer(); len(got) != 0 {
+		t.Errorf("Trailer = %v, want empty even when the reply carried metadata", got)
 	}
 }
 
-// TestClientStreamRecvMsgReturnsPeerStatus verifies status before body decode.
 func TestClientStreamRecvMsgReturnsPeerStatus(t *testing.T) {
-	s, _, cancel := newTestClientStream()
+	s, _, cancel := newTestClientStream(context.Background())
 	defer cancel()
-	payload := &testBuffer{data: []byte("not a protobuf response")}
+	payload := newTestBuffer([]byte("not a protobuf response"))
 	option := WithCallOptions(&api.CallOptions{Code: uint32(codes.ResourceExhausted), Desc: "busy"})
-	if err := s.Awake(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, option); err != nil {
+	if err := s.Awake(context.Background(), &sliceRecver{buffers: []mem.Buffer{payload}}, option); err != nil {
 		t.Fatalf("Awake: %v", err)
 	}
 	err := s.RecvMsg(&api.EchoResponse{})
-	if status.Code(err) != codes.ResourceExhausted || payload.freed != 1 {
-		t.Errorf("RecvMsg error/frees = %v/%d", err, payload.freed)
+	if status.Code(err) != codes.ResourceExhausted || status.Convert(err).Message() != "busy" || payload.freed.Load() != 1 {
+		t.Errorf("RecvMsg error/frees = %v/%d", err, payload.freed.Load())
 	}
 }
 
-// TestClientStreamRecvMsgUsesReplySubtype verifies custom response codec lookup.
 func TestClientStreamRecvMsgUsesReplySubtype(t *testing.T) {
-	s, _, cancel := newTestClientStream()
+	s, _, cancel := newTestClientStream(context.Background())
 	defer cancel()
-	WithCodec(staticEncoding{name: "custom", data: []byte("custom-response")})(&s.Options)
-	payload := &testBuffer{data: []byte("custom-response")}
-	option := WithCallOptions(&api.CallOptions{Code: uint32(codes.OK), EncodingName: "custom"})
-	if err := s.Awake(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, option); err != nil {
+	WithCodec(staticEncoding{name: "stream-custom", data: []byte("custom-response")})(&s.Options)
+	payload := newTestBuffer([]byte("custom-response"))
+	option := WithCallOptions(&api.CallOptions{Code: uint32(codes.OK), EncodingName: "stream-custom"})
+	if err := s.Awake(context.Background(), &sliceRecver{buffers: []mem.Buffer{payload}}, option); err != nil {
 		t.Fatalf("Awake: %v", err)
 	}
 	var decoded []byte
 	if err := s.RecvMsg(&decoded); err != nil {
 		t.Fatalf("RecvMsg: %v", err)
 	}
-	if string(decoded) != "custom-response" || payload.freed != 1 {
-		t.Errorf("decoded/frees = %q/%d", decoded, payload.freed)
+	if string(decoded) != "custom-response" || payload.freed.Load() != 1 {
+		t.Errorf("decoded/frees = %q/%d", decoded, payload.freed.Load())
 	}
 }
 
-// TestClientStreamAwakeFreesUndeliverablePayload covers canceled and full-slot paths.
+func TestClientStreamRecvMsgUnknownSubtypeFallsBackToProto(t *testing.T) {
+	s, _, cancel := newTestClientStream(context.Background())
+	defer cancel()
+	payload := testMessageBuffer(t, &api.EchoResponse{Message: "fallback"})
+	option := WithCallOptions(&api.CallOptions{Code: uint32(codes.OK), EncodingName: "not-registered"})
+	if err := s.Awake(context.Background(), &sliceRecver{buffers: []mem.Buffer{payload}}, option); err != nil {
+		t.Fatalf("Awake: %v", err)
+	}
+	var out api.EchoResponse
+	if err := s.RecvMsg(&out); err != nil {
+		t.Fatalf("RecvMsg: %v", err)
+	}
+	if out.Message != "fallback" || payload.freed.Load() != 1 {
+		t.Errorf("response/frees = %q/%d", out.Message, payload.freed.Load())
+	}
+}
+
 func TestClientStreamAwakeFreesUndeliverablePayload(t *testing.T) {
 	t.Run("canceled", func(t *testing.T) {
-		s, _, cancel := newTestClientStream()
+		s, _, cancel := newTestClientStream(context.Background())
 		cancel()
-		payload := &testBuffer{data: []byte("late")}
-		if err := s.Awake(context.Background(), &sliceRecver{buffers: []Buffer{payload}}, WithCallOptions(&api.CallOptions{})); err != nil {
+		payload := newTestBuffer([]byte("late"))
+		if err := s.Awake(context.Background(), &sliceRecver{buffers: []mem.Buffer{payload}}, WithCallOptions(&api.CallOptions{})); err != nil {
 			t.Fatalf("Awake: %v", err)
 		}
-		if payload.freed != 1 {
-			t.Errorf("late payload freed %d times", payload.freed)
+		if payload.freed.Load() != 1 {
+			t.Errorf("late payload freed %d times", payload.freed.Load())
 		}
 	})
 	t.Run("occupied", func(t *testing.T) {
-		s, _, cancel := newTestClientStream()
+		s, _, cancel := newTestClientStream(context.Background())
 		defer cancel()
-		parked := &testBuffer{data: []byte("first")}
+		parked := newTestBuffer([]byte("first"))
 		s.c <- &reply{Buffer: parked}
-		extra := &testBuffer{data: []byte("second")}
-		if err := s.Awake(context.Background(), &sliceRecver{buffers: []Buffer{extra}}, WithCallOptions(&api.CallOptions{})); err != nil {
+		extra := newTestBuffer([]byte("second"))
+		if err := s.Awake(context.Background(), &sliceRecver{buffers: []mem.Buffer{extra}}, WithCallOptions(&api.CallOptions{})); err != nil {
 			t.Fatalf("Awake: %v", err)
 		}
-		if extra.freed != 1 || parked.freed != 0 || !errors.Is(s.Context().Err(), context.Canceled) {
-			t.Errorf("extra/parked/context = %d/%d/%v", extra.freed, parked.freed, s.Context().Err())
+		if extra.freed.Load() != 1 || parked.freed.Load() != 0 || !errors.Is(s.Context().Err(), context.Canceled) {
+			t.Errorf("extra/parked/context = %d/%d/%v", extra.freed.Load(), parked.freed.Load(), s.Context().Err())
 		}
 	})
 }
 
-// TestClientStreamCloseSendCancelsAndDeregistersOnce fixes current full-close semantics.
+func TestClientStreamAwakePropagatesReceiveFailure(t *testing.T) {
+	s, _, cancel := newTestClientStream(context.Background())
+	defer cancel()
+	if err := s.Awake(context.Background(), &sliceRecver{err: io.ErrUnexpectedEOF}, WithCallOptions(&api.CallOptions{})); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Awake error = %v, want UnexpectedEOF", err)
+	}
+}
+
 func TestClientStreamCloseSendCancelsAndDeregistersOnce(t *testing.T) {
-	s, recorder, cancel := newTestClientStream()
+	s, recorder, cancel := newTestClientStream(context.Background())
 	defer cancel()
 	deleted := 0
 	s.deleteStream = func(id uint32) {
@@ -166,26 +165,34 @@ func TestClientStreamCloseSendCancelsAndDeregistersOnce(t *testing.T) {
 	if err := s.SendMsg(&api.EchoRequest{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("SendMsg after CloseSend = %v", err)
 	}
-	if len(recorder.sentFrames()) != 0 {
+	if len(recorder.sentCalls()) != 0 {
 		t.Error("SendMsg wrote after CloseSend")
 	}
 }
 
-// TestClientStreamRecvMapsTerminalStates covers channel close, cancel and deadline.
 func TestClientStreamRecvMapsTerminalStates(t *testing.T) {
 	t.Run("closed channel", func(t *testing.T) {
-		s, _, cancel := newTestClientStream()
+		s, _, cancel := newTestClientStream(context.Background())
 		defer cancel()
 		close(s.c)
-		if _, err := s.recv(); status.Code(err) != codes.Canceled {
-			t.Errorf("recv error = %v, want Canceled", err)
+		if _, err := s.Recv(); status.Code(err) != codes.Canceled {
+			t.Errorf("Recv error = %v, want Canceled", err)
 		}
 	})
 	t.Run("canceled", func(t *testing.T) {
-		s, _, cancel := newTestClientStream()
+		s, _, cancel := newTestClientStream(context.Background())
 		cancel()
-		if _, err := s.recv(); status.Code(err) != codes.Canceled {
-			t.Errorf("recv error = %v, want Canceled", err)
+		if _, err := s.Recv(); status.Code(err) != codes.Canceled {
+			t.Errorf("Recv error = %v, want Canceled", err)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		s, _, streamCancel := newTestClientStream(ctx)
+		defer streamCancel()
+		if _, err := s.Recv(); status.Code(err) != codes.Unavailable {
+			t.Errorf("Recv error = %v, want Unavailable", err)
 		}
 	})
 }

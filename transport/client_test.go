@@ -15,6 +15,29 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+func TestClientResolvesHeaderCodecAtCallTime(t *testing.T) {
+	previous := encoding.GetCodec(encoding.Name)
+	t.Cleanup(func() { encoding.RegisterCodecV2(previous) })
+
+	c, recorder := newTestClient()
+	defer func() { _ = c.Close() }()
+	stop := errors.New("stop after recording the write")
+	recorder.err = stop
+	encoding.RegisterCodecV1(staticEncoding{name: encoding.Name, data: []byte("current-header")})
+
+	_, err := c.RoundTrip(context.Background(), "/api.EchoService/Echo", []byte("body"))
+	if !errors.Is(err, stop) {
+		t.Fatalf("RoundTrip error = %v, want recorded write failure", err)
+	}
+	frames := recorder.sentFrames()
+	if len(frames) != 2 {
+		t.Fatalf("Send wrote %d frames, want 2", len(frames))
+	}
+	if got := string(frames[0]); got != "current-header" {
+		t.Errorf("header = %q, want codec registered after client construction", got)
+	}
+}
+
 func TestClientAllocatesDisjointIDs(t *testing.T) {
 	c, _ := newTestClient()
 	defer func() { _ = c.Close() }()

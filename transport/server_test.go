@@ -33,7 +33,6 @@ func newTestInterceptor(recorder *recordingSender) *interceptor {
 	so.RegisterService(&api.EchoService_ServiceDesc, &testEchoServer{})
 	return &interceptor{
 		Options: so.Options, Sender: recorder, desc: so.desc,
-		CodecV2: encoding.GetCodec(encoding.Name),
 	}
 }
 
@@ -120,7 +119,7 @@ func TestServerInterceptorRoutesMultipleServices(t *testing.T) {
 			},
 		}},
 	}, nil)
-	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc, CodecV2: encoding.GetCodec(encoding.Name)}
+	i := &interceptor{Options: so.Options, Sender: recorder, desc: so.desc}
 	recv, _ := requestFrames(t, &api.CallOptions{
 		StreamID: 8, FullMethodName: "/api.OtherService/Echo", EncodingName: encoding.Name,
 	}, &api.EchoRequest{Message: "route"})

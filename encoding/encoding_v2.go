@@ -128,3 +128,20 @@ func (c stdCodecV1) Marshal(v any) (mem.Buffer, error) {
 func (c stdCodecV1) Unmarshal(b mem.Buffer, v any) error {
 	return c.Codec.Unmarshal(b.ReadOnlyData(), v)
 }
+
+// Marshal serializes v with the codec currently registered under Name. The
+// lookup happens on every call, so replacing the proto registration affects the
+// next call; an absent registration uses the built-in protobuf codec. The caller
+// owns the returned buffer and must free it exactly once.
+func Marshal(v any) (mem.Buffer, error) {
+	codec := GetCodec(Name)
+	return codec.Marshal(v)
+}
+
+// Unmarshal decodes b with the codec currently registered under Name. The lookup
+// happens on every call, with the built-in protobuf codec as the fallback. The
+// input is borrowed and remains owned by the caller, which must free it when done.
+func Unmarshal(b mem.Buffer, v any) error {
+	codec := GetCodec(Name)
+	return codec.Unmarshal(b, v)
+}

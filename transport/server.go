@@ -106,16 +106,14 @@ func WithServerTimeout(d time.Duration) ServerOption {
 
 // Handle serves one connection through the framing channel and per-connection
 // interceptor. Its dispatch table contains only explicitly registered services.
-// The channel uses readTimeout and writeTimeout; header and body codecs come
-// from the process-wide registry.
+// The channel uses readTimeout and writeTimeout. Each request header resolves the
+// current proto codec through encoding.Unmarshal; bodies use their named subtype.
 //
 // One call at a time is by design: the wire is a single length-prefixed frame
 // stream per connection, so reads cannot run in parallel without risking a
 // frame boundary. Concurrency comes from connections instead — the K8s Service
 // in front of the pods fans requests out across them.
 func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
-	// Resolve the request-header codec from the process-wide registry when the
-	// connection starts. Bodies use the subtype named by each request.
 	ch := newChannel(c, WithReadTimeout(so.readTimeout), WithWriteTimeout(so.writeTimeout))
 	defer func() { _ = ch.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = ch.Close() })
@@ -124,7 +122,6 @@ func (so ServerOptions) Handle(ctx context.Context, c net.Conn) error {
 		Sender:  ch,
 		Options: so.Options,
 		desc:    so.desc,
-		CodecV2: encoding.GetCodec(encoding.Name),
 	}
 	for {
 		select {
@@ -155,12 +152,11 @@ func (so *ServerOptions) RegisterService(sd *grpc.ServiceDesc, srv any) {
 }
 
 // interceptor is the per-connection dispatcher. ServerOptions.Handle builds one
-// with the connection's sender, registered services, transport options and the
-// header codec, then feeds it request frame pairs until the connection ends.
+// with the connection's sender, registered services and transport options, then
+// feeds it request frame pairs until the connection ends.
 type interceptor struct {
 	Options
 	Sender
-	encoding.CodecV2
 	desc []desc
 	// streams map[uint32]AwakeCloser
 }
@@ -170,8 +166,8 @@ type interceptor struct {
 // unknown services and methods, including stream methods, are answered with
 // codes.Unimplemented.
 //
-// Codec is resolved from the process-wide registry under encoding.Name when the
-// connection starts. Body lookup uses the request subtype, with unknown names
+// Each Handle call resolves the current codec under encoding.Name to decode the
+// request header. Body lookup uses the request subtype, with unknown names
 // falling back to protobuf. Success and handler failure are returned as response
 // options and sent as a header/Empty-or-reply pair; sender errors propagate to
 // ServerOptions.Handle. A body that fails to decode is a plain handler error and
@@ -195,13 +191,12 @@ func (interceptor *interceptor) interceptor(ctx context.Context, recv Recver) er
 // them after Handle returns.
 func (interceptor *interceptor) Handle(ctx context.Context, h, b mem.Buffer) error {
 	var opts api.CallOptions
-	if err := interceptor.Unmarshal(h, &opts); err != nil {
+	if err := encoding.Unmarshal(h, &opts); err != nil {
 		return err
 	}
 	s := sender{
 		Options: interceptor.Options,
 		Sender:  interceptor.Sender,
-		CodecV2: interceptor.CodecV2,
 	}
 	_, n := path.Split(path.Dir(opts.FullMethodName))
 	for i := range interceptor.desc {
@@ -214,8 +209,8 @@ func (interceptor *interceptor) Handle(ctx context.Context, h, b mem.Buffer) err
 		}
 		return s.send(reply, info)
 	}
-	// Unknown services still need the connection's codec registry so their body
-	// can be consumed and the Unimplemented response encoded.
+	// Unknown services still use the process-wide registry to consume the body
+	// and encode the Unimplemented response.
 	sd := desc{Options: interceptor.Options}
 	reply, info, err := sd.Handle(ctx, b, &opts)
 	if err != nil {

@@ -33,19 +33,39 @@ func (c testCodecV1) Unmarshal(p []byte, v any) error {
 	return nil
 }
 
-// testCodecV2 makes registrations distinguishable without changing protobuf.
-type testCodecV2 struct{ name string }
+// testCodecV2 makes registrations distinguishable and optionally records custom
+// marshal and unmarshal behavior without changing the default test round trip.
+type testCodecV2 struct {
+	name      string
+	marshal   func(any) (mem.Buffer, error)
+	unmarshal func(mem.Buffer, any) error
+}
 
 func (c *testCodecV2) Name() string { return c.name }
 func (c *testCodecV2) Marshal(v any) (mem.Buffer, error) {
+	if c.marshal != nil {
+		return c.marshal(v)
+	}
 	b := mem.GetBuf(len(v.(string)))
 	copy(b.ReadOnlyData(), v.(string))
 	return b, nil
 }
 func (c *testCodecV2) Unmarshal(b mem.Buffer, v any) error {
+	if c.unmarshal != nil {
+		return c.unmarshal(b, v)
+	}
 	*(v.(*string)) = string(b.ReadOnlyData())
 	return nil
 }
+
+// testBuffer is an unpooled buffer that records whether a codec freed its input.
+type testBuffer struct {
+	data  []byte
+	freed int
+}
+
+func (b *testBuffer) Free()                { b.freed++ }
+func (b *testBuffer) ReadOnlyData() []byte { return b.data }
 
 // preserveRegistry restores only keys a test touches, leaving unrelated global
 // registrations intact. Registry tests never run in parallel by design.
@@ -130,6 +150,105 @@ func TestDefaultCodecV2RoundTripsPooledProtobuf(t *testing.T) {
 	}
 	if err := codec.Unmarshal(b, new(string)); status.Code(err) != codes.Unimplemented {
 		t.Errorf("non-protobuf Unmarshal code = %v, want Unimplemented", status.Code(err))
+	}
+}
+
+func TestPackageCodecFunctionsUseBuiltinProtoFallback(t *testing.T) {
+	preserveRegistry(t, Name)
+	delete(registeredCodecs, Name)
+
+	want := &api.CallOptions{StreamID: 17, FullMethodName: "/api.EchoService/Echo"}
+	b, err := Marshal(want)
+	if err != nil {
+		t.Fatalf("Marshal through fallback: %v", err)
+	}
+	if b == nil {
+		t.Fatal("Marshal through fallback returned a nil buffer")
+	}
+	defer b.Free()
+	var got api.CallOptions
+	if err := Unmarshal(b, &got); err != nil {
+		t.Fatalf("Unmarshal through fallback: %v", err)
+	}
+	if !proto.Equal(&got, want) {
+		t.Errorf("round trip = %v, want %v", &got, want)
+	}
+}
+
+func TestPackageCodecFunctionsResolveCurrentProtoRegistration(t *testing.T) {
+	preserveRegistry(t, Name)
+	newCodec := func(prefix string) *testCodecV2 {
+		return &testCodecV2{
+			name: Name,
+			marshal: func(v any) (mem.Buffer, error) {
+				return newEmptyBuffer([]byte(prefix + v.(string))), nil
+			},
+			unmarshal: func(b mem.Buffer, v any) error {
+				*(v.(*string)) = prefix + string(b.ReadOnlyData())
+				return nil
+			},
+		}
+	}
+
+	RegisterCodecV2(newCodec("first:"))
+	b, err := Marshal("request")
+	if err != nil {
+		t.Fatalf("first Marshal: %v", err)
+	}
+	if got := string(b.ReadOnlyData()); got != "first:request" {
+		t.Errorf("first payload = %q, want first:request", got)
+	}
+	b.Free()
+
+	RegisterCodecV2(newCodec("second:"))
+	b, err = Marshal("request")
+	if err != nil {
+		t.Fatalf("second Marshal: %v", err)
+	}
+	if got := string(b.ReadOnlyData()); got != "second:request" {
+		t.Errorf("replacement payload = %q, want second:request", got)
+	}
+	b.Free()
+
+	input := &testBuffer{data: []byte("reply")}
+	var decoded string
+	if err := Unmarshal(input, &decoded); err != nil {
+		t.Fatalf("replacement Unmarshal: %v", err)
+	}
+	if decoded != "second:reply" {
+		t.Errorf("decoded = %q, want second:reply", decoded)
+	}
+	if input.freed != 0 {
+		t.Errorf("Unmarshal freed its borrowed input %d times", input.freed)
+	}
+}
+
+func TestPackageCodecFunctionsPropagateErrors(t *testing.T) {
+	preserveRegistry(t, Name)
+	boom := errors.New("codec failure")
+	RegisterCodecV2(&testCodecV2{
+		name: Name,
+		marshal: func(any) (mem.Buffer, error) {
+			return nil, boom
+		},
+		unmarshal: func(mem.Buffer, any) error {
+			return boom
+		},
+	})
+
+	b, err := Marshal("request")
+	if !errors.Is(err, boom) {
+		t.Errorf("Marshal error = %v, want codec failure", err)
+	}
+	if b != nil {
+		t.Error("failed Marshal returned a buffer")
+	}
+	input := &testBuffer{data: []byte("reply")}
+	if err := Unmarshal(input, new(string)); !errors.Is(err, boom) {
+		t.Errorf("Unmarshal error = %v, want codec failure", err)
+	}
+	if input.freed != 0 {
+		t.Errorf("failed Unmarshal freed its borrowed input %d times", input.freed)
 	}
 }
 

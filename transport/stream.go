@@ -111,11 +111,10 @@ func (s *clientStream) Close() error {
 	return nil
 }
 
-// SendMsg encodes v through the embedded sender and writes one header/payload
-// pair. The header was built by createStream with the allocated id and
-// encoding.Name already set. Caller options may select another registered body
-// subtype but cannot replace the id. An already-ended stream returns its context
-// error without writing.
+// SendMsg encodes v through a sender and writes one header/payload pair. The
+// header was built by createStream with the allocated id and encoding.Name already
+// set. Caller options may select another registered body subtype but cannot replace
+// the id. An already-ended stream returns its context error without writing.
 func (s *clientStream) SendMsg(v any) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
@@ -123,7 +122,6 @@ func (s *clientStream) SendMsg(v any) error {
 	sender := sender{
 		Options: s.Options,
 		Sender:  s.Sender,
-		CodecV2: encoding.GetCodec(encoding.Name),
 	}
 	return sender.send(v, s.CallOption)
 }

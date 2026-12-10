@@ -125,7 +125,6 @@ func newTestClient() (*client, *recordingSendCloser) {
 		streams:    make(map[uint32]AwakeCloser),
 		unaryID:    1,
 		streamID:   2,
-		CodecV2:    encoding.GetCodec(encoding.Name),
 	}, sender
 }
 

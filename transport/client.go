@@ -36,9 +36,9 @@ import (
 )
 
 // client is the RoundTripper implementation: it owns the connection, the RPC
-// table and the receive loop. Its embedded CodecV2 resolves under encoding.Name
-// when the client is constructed; body lookup by streams uses the process-wide
-// registry.
+// table and the receive loop. Header encoding goes through the package-level
+// encoding helpers, which resolve the proto codec on every call; body lookup uses
+// the process-wide registry.
 //
 // streams, unaryID and streamID are guarded by the embedded RWMutex. Unary RPCs
 // allocate odd ids and client streams allocate even ids from independent
@@ -49,7 +49,6 @@ type client struct {
 	Options
 	RoundTripper
 	SendCloser
-	encoding.CodecV2
 	streams map[uint32]AwakeCloser
 	// unaryID starts at 1 and streamID at 2; each advances by two after every
 	// allocation, keeping unary and non-server-streaming RPC ids disjoint.
@@ -95,7 +94,6 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 		streams:    make(map[uint32]AwakeCloser),
 		unaryID:    1,
 		streamID:   2,
-		CodecV2:    encoding.GetCodec(encoding.Name),
 	}
 	go func() {
 		if err := rt.Handle(context.WithoutCancel(ctx), ch); err != nil {
@@ -112,9 +110,6 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 func (c *client) Handle(ctx context.Context, recv Recver) error {
 	// The receive loop owns the connection; a close error here has nobody left
 	// to report to, and the loop's own error is what it returns.
-	//
-	// Resolve the reply-header codec once from the process-wide registry. A
-	// same-name custom registration may replace the built-in protobuf codec.
 	defer func() { _ = c.Close() }()
 	for {
 		select {
@@ -138,7 +133,7 @@ func (c *client) interceptor(ctx context.Context, recv Recver) error {
 	}
 	defer p.Free()
 	var opts api.CallOptions
-	if err := c.Unmarshal(p, &opts); err != nil {
+	if err := encoding.Unmarshal(p, &opts); err != nil {
 		return err
 	}
 	s := c.getStream(opts.StreamID)
@@ -225,7 +220,7 @@ func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientSt
 //
 // Unlike createUnary, it adds no read timeout: the child context only carries
 // the caller's deadline and cancellation. The client's Options and Sender are
-// copied into the embedded sender. The header starts with the allocated id and
+// copied into the clientStream. The header starts with the allocated id and
 // encoding.Name; supplied options can set the method, status and body subtype,
 // but cannot replace the id. SendMsg then emits that header and a body encoded
 // with the selected subtype.
@@ -298,12 +293,12 @@ func (c *client) getStream(sid uint32) AwakeCloser {
 	return c.streams[sid]
 }
 
-// Invoke performs one unary call: it encodes req through the codec registered
-// under encoding.Name, hands the bytes to RoundTrip, then decodes the reply into
-// reply with that same codec. The header, the stream id, the caller deadline and
-// the status check all belong to RoundTrip. grpc.CallOption values are accepted
-// for interface compatibility and ignored; metadata and the deadline travel
-// through ctx.
+// Invoke performs one unary call: encoding.Marshal encodes req with the codec
+// currently registered under encoding.Name, RoundTrip sends those bytes, then
+// encoding.Unmarshal decodes the reply through the current registry. The header,
+// stream id, caller deadline and status check all belong to RoundTrip.
+// grpc.CallOption values are accepted for interface compatibility and ignored;
+// metadata and the deadline travel through ctx.
 //
 // The request buffer is freed when Invoke returns, and the header buffer when
 // RoundTrip returns. RoundTrip has written both frames to the connection before
@@ -311,7 +306,7 @@ func (c *client) getStream(sid uint32) AwakeCloser {
 // error the write either completed or closed the connection, so nothing is left
 // pending on a pooled buffer.
 func (c *client) Invoke(ctx context.Context, method string, req any, reply any, _ ...grpc.CallOption) error {
-	b, err := c.Marshal(req)
+	b, err := encoding.Marshal(req)
 	if err != nil {
 		return err
 	}
@@ -321,7 +316,7 @@ func (c *client) Invoke(ctx context.Context, method string, req any, reply any, 
 		return err
 	}
 	defer result.Free()
-	if err := c.Unmarshal(result, reply); err != nil {
+	if err := encoding.Unmarshal(result, reply); err != nil {
 		return err
 	}
 	return nil
@@ -354,7 +349,7 @@ func (c *client) RoundTrip(ctx context.Context, method string, b []byte, opts ..
 	// resolve both the request and response body codecs.
 	in := api.CallOptions{FullMethodName: method}
 	s.apply(&in)
-	h, err := c.Marshal(&in)
+	h, err := encoding.Marshal(&in)
 	if err != nil {
 		return nil, err
 	}

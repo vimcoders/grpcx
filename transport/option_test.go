@@ -109,7 +109,7 @@ func TestWithCodecPublishesProcessWideV1Adapter(t *testing.T) {
 
 func TestSenderSendWritesHeaderAndPayload(t *testing.T) {
 	recorder := &recordingSender{}
-	s := sender{Options: DefaultOptions(), Sender: recorder, CodecV2: encoding.GetCodec(encoding.Name)}
+	s := sender{Options: DefaultOptions(), Sender: recorder}
 	err := s.send(&api.EchoRequest{Message: "hello"}, &CallOptions{
 		StreamID: 4, FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
 	})
@@ -132,7 +132,7 @@ func TestSenderSendWritesHeaderAndPayload(t *testing.T) {
 
 func TestSenderUnknownSubtypeUsesProtobufFallback(t *testing.T) {
 	recorder := &recordingSender{}
-	s := sender{Options: DefaultOptions(), Sender: recorder, CodecV2: encoding.GetCodec(encoding.Name)}
+	s := sender{Options: DefaultOptions(), Sender: recorder}
 	if err := s.send(&api.EchoRequest{Message: "fallback"}, &CallOptions{StreamID: 9, EncodingName: "missing"}); err != nil {
 		t.Fatalf("send with unknown subtype: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestSenderUnknownSubtypeUsesProtobufFallback(t *testing.T) {
 
 func TestSenderMarshalFailureWritesNothing(t *testing.T) {
 	recorder := &recordingSender{}
-	s := sender{Options: DefaultOptions(), Sender: recorder, CodecV2: encoding.GetCodec(encoding.Name)}
+	s := sender{Options: DefaultOptions(), Sender: recorder}
 	if err := s.send(nil, &CallOptions{EncodingName: encoding.Name}); status.Code(err) != codes.Unimplemented {
 		t.Errorf("send(nil) code = %v, want Unimplemented", status.Code(err))
 	}
@@ -163,7 +163,7 @@ func TestSenderMarshalFailureWritesNothing(t *testing.T) {
 func TestSenderPropagatesWriteFailure(t *testing.T) {
 	boom := errors.New("write")
 	recorder := &recordingSender{err: boom}
-	s := sender{Options: DefaultOptions(), Sender: recorder, CodecV2: encoding.GetCodec(encoding.Name)}
+	s := sender{Options: DefaultOptions(), Sender: recorder}
 	if err := s.send(&api.EchoRequest{}, &CallOptions{}); !errors.Is(err, boom) {
 		t.Errorf("send error = %v, want write failure", err)
 	}

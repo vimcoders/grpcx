@@ -170,7 +170,6 @@ func DefaultOptions() Options {
 type sender struct {
 	Options
 	Sender
-	encoding.CodecV2
 }
 
 // send writes m as two frames: the call options as the header, then m as the
@@ -196,7 +195,7 @@ func (s sender) send(m any, opts ...CallOption) error {
 	for _, v := range opts {
 		v.apply(&opt)
 	}
-	h, err := s.Marshal(&opt)
+	h, err := encoding.Marshal(&opt)
 	if err != nil {
 		return err
 	}

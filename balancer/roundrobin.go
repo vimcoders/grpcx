@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/url"
 	"sync"
@@ -30,7 +31,10 @@ type rrBuilder struct {
 	resolve func(context.Context) ([]resolver.Address, error)
 }
 
-// Build builds a round robin balancer.
+// Build starts an independent keepalive loop and runs the first Ping before
+// returning the picker. If that resolve fails, Close cancels the keepalive loop
+// and errors.Join preserves both the resolver error and any close error.
+// The caller's ctx bounds only this initial health pass, not the loop's lifetime.
 func (b *rrBuilder) Build(ctx context.Context, endpoint string, opts ...transport.Option) (Picker, error) {
 	childCtx, cancel := context.WithCancel(context.Background())
 	// Create a round robin balancer.
@@ -40,15 +44,14 @@ func (b *rrBuilder) Build(ctx context.Context, endpoint string, opts ...transpor
 		cancel:  cancel,
 	}
 	go func() {
-		// The keepalive loop ends with the balancer's context, so only an
-		// unexpected exit is worth reporting.
+		// Keepalive returns Canceled for an ordinary Close as well as resolver
+		// failures during pod churn; both are recorded at debug level.
 		if err := x.Keepalive(childCtx, opts...); err != nil {
 			slog.Debug("balancer: keepalive exited", "endpoint", endpoint, "error", err)
 		}
 	}()
 	if err := x.Ping(ctx); err != nil {
-		cancel()
-		return nil, err
+		return nil, errors.Join(err, x.Close())
 	}
 	// Return the round robin balancer.
 	return &x, nil

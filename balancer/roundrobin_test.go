@@ -1,8 +1,12 @@
 package balancer
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,13 +239,48 @@ func TestBuildPingsBeforeReturning(t *testing.T) {
 	}
 }
 
+// syncLogBuffer makes keepalive termination observable without racing the
+// logger's background goroutine.
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestBuildFailsOnFirstResolve(t *testing.T) {
 	boom := errors.New("no dns")
 	b := &rrBuilder{
 		resolve: func(context.Context) ([]resolver.Address, error) { return nil, boom },
-		dial:    func(context.Context) (transport.RoundTripper, error) { return &fakeRT{}, nil },
+		dial: func(context.Context) (transport.RoundTripper, error) {
+			t.Fatal("Build dialed after the initial resolve failed")
+			return nil, nil
+		},
 	}
-	if _, err := b.Build(context.Background(), "test"); !errors.Is(err, boom) {
-		t.Errorf("err = %v, want %v", err, boom)
+	logs := &syncLogBuffer{}
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	picker, err := b.Build(context.Background(), "test")
+	if picker != nil || !errors.Is(err, boom) {
+		t.Fatalf("Build = %v/%v, want nil error wrapping %v", picker, err, boom)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !strings.Contains(logs.String(), "balancer: keepalive exited") {
+		if time.Now().After(deadline) {
+			t.Fatal("Build returned without closing the keepalive loop")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

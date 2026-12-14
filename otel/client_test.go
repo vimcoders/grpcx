@@ -30,6 +30,7 @@ type fakeConn struct {
 	rtCalls          int
 	closes           int
 	err              error
+	closeErr         error
 }
 
 // Invoke implements grpc.ClientConnInterface.
@@ -58,10 +59,11 @@ func (f *fakeConn) RoundTrip(ctx context.Context, method string, _ []byte, _ ...
 	return nil, f.err
 }
 
-// Close implements grpcx.ClientConnInterface.
+// Close implements grpcx.ClientConnInterface and returns the configured error
+// so tests can verify that the router deliberately discards backend close errors.
 func (f *fakeConn) Close() error {
 	f.closes++
-	return nil
+	return f.closeErr
 }
 
 // service is one route's descriptor.
@@ -223,6 +225,19 @@ func TestInvokeReportsUnimplementedForAnUnknownMethod(t *testing.T) {
 	}
 }
 
+// TestInvokeSkipsRoutesWithoutTheMethod verifies that a matching service name
+// is not enough: lookup continues without forwarding to that route.
+func TestInvokeSkipsRoutesWithoutTheMethod(t *testing.T) {
+	conn := &fakeConn{}
+	c := &Client{desc: []desc{route(service("api.EchoService", "Other"), conn)}}
+	if err := c.Invoke(context.Background(), "/api.EchoService/Echo", nil, nil); status.Code(err) != codes.Unimplemented {
+		t.Errorf("code = %v, want Unimplemented", status.Code(err))
+	}
+	if len(conn.invoked) != 0 {
+		t.Errorf("route without Echo received calls: %v", conn.invoked)
+	}
+}
+
 // TestInvokeRequiresTheCanonicalForm covers the asymmetry with RoundTrip: the
 // bare name that the framed path accepts never matches on the unary path.
 func TestInvokeRequiresTheCanonicalForm(t *testing.T) {
@@ -241,6 +256,21 @@ func TestCloseClosesEveryRoute(t *testing.T) {
 	c, a, b := twoRoutes()
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if a.closes != 1 || b.closes != 1 {
+		t.Errorf("closes a=%d b=%d, want 1 each", a.closes, b.closes)
+	}
+}
+
+func TestCloseDiscardsRouteErrorsAndClosesEveryRoute(t *testing.T) {
+	a := &fakeConn{closeErr: status.Unavailable.Err()}
+	b := &fakeConn{}
+	c := &Client{desc: []desc{
+		route(service("api.EchoService", "Echo"), a),
+		route(service("api.PingService", "Ping"), b),
+	}}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close returned a backend error: %v", err)
 	}
 	if a.closes != 1 || b.closes != 1 {
 		t.Errorf("closes a=%d b=%d, want 1 each", a.closes, b.closes)
@@ -325,6 +355,20 @@ func TestRegisterServiceReportsAnUnresolvableEndpoint(t *testing.T) {
 	}
 	if len(c.desc) != 0 {
 		t.Errorf("routes = %d, want none after a failed resolve", len(c.desc))
+	}
+}
+
+// TestRegisterServiceToleratesInitialDialFailure covers the balancer contract:
+// resolution succeeded, so the route is registered with an empty pool and
+// keepalive can dial the endpoint later.
+func TestRegisterServiceToleratesInitialDialFailure(t *testing.T) {
+	var c Client
+	if err := c.RegisterService(freeAddr(t), service("api.EchoService", "Echo")); err != nil {
+		t.Fatalf("RegisterService: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if len(c.desc) != 1 {
+		t.Errorf("routes = %d, want 1 after a dial-only failure", len(c.desc))
 	}
 }
 

@@ -74,7 +74,8 @@ func (c *Client) RegisterService(endpoint string, sd *grpc.ServiceDesc, opts ...
 // order. Empty and unknown methods return Unimplemented without injection.
 //
 // A matched call injects W3C TraceContext into a clone of the grpcx metadata
-// before forwarding. Existing entries are retained and the parent map is not
+// before forwarding. Existing non-trace entries are retained, trace propagation
+// fields follow the propagator's replacement rules, and the parent map is not
 // modified.
 func (c *Client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
 	_, m := path.Split(method)
@@ -104,8 +105,9 @@ func (c *Client) RoundTrip(ctx context.Context, method string, b []byte, opts ..
 // RoundTrip there is no bare-method fallback, so a name without a service prefix
 // never matches. A method no route declares is reported as Unimplemented without
 // injection. A matched call injects W3C TraceContext into a clone of the grpcx
-// metadata before forwarding, retaining existing entries without modifying the
-// parent map.
+// metadata before forwarding. Existing non-trace entries are retained, trace
+// propagation fields follow the propagator's replacement rules, and the parent
+// map is not modified.
 func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, opts ...grpc.CallOption) error {
 	_, m := path.Split(method)
 	_, n := path.Split(path.Dir(method))

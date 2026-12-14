@@ -182,6 +182,16 @@ func TestAppendToContextTreatsPresentNilMapAsEmpty(t *testing.T) {
 	}
 }
 
+func TestSetOnNilMapPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("Set on a nil MD did not panic")
+		}
+	}()
+	var md MD
+	md.Set("key", "value")
+}
+
 func TestSetNormalizesKeysAndKeysUsesMapOrder(t *testing.T) {
 	md := make(MD)
 	md.Set("User-Key", "first")

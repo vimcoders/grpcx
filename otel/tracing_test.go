@@ -148,6 +148,22 @@ func TestUnaryServerInterceptorExtractsRemoteParentAndEndsSpan(t *testing.T) {
 	}
 }
 
+func TestUnaryServerInterceptorEndsSpanOnPanic(t *testing.T) {
+	tracer := &recordingTracer{}
+	interceptor := WithUnaryServerInterceptor(tracer)
+	defer func() {
+		if recover() == nil {
+			t.Error("handler panic was not propagated")
+		}
+		if tracer.span == nil || tracer.span.ended != 1 {
+			t.Errorf("span End calls = %v, want exactly 1 after panic", tracer.span)
+		}
+	}()
+	_, _ = interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/panic"}, func(context.Context, any) (any, error) {
+		panic("handler panic")
+	})
+}
+
 func TestUnaryServerInterceptorWithoutMetadataUsesOriginalContext(t *testing.T) {
 	ctx := context.Background()
 	tracer := &recordingTracer{}

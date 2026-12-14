@@ -153,8 +153,8 @@ func (rr *RoundRobin) Ping(ctx context.Context) error {
 	// address count and defaultLimit. Unimplemented does not evict a backend;
 	// other ping errors and surplus entries are dropped without being closed.
 	for _, cc := range rr.clone() {
-		pingClient := api.NewHealthServiceClient(cc)
-		if _, err := pingClient.Ping(ctx, &api.PingRequest{}); err != nil && status.Code(err) != codes.Unimplemented {
+		hc := api.NewHealthServiceClient(cc)
+		if _, err := hc.Ping(ctx, &api.PingRequest{}); err != nil && status.Code(err) != codes.Unimplemented {
 			continue
 		}
 		if len(ncc) >= limit {

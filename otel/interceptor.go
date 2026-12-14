@@ -12,10 +12,12 @@ import (
 // named info.FullMethod. It extracts W3C TraceContext from grpcx metadata when
 // present, starts the span with the resulting context, and ends the span after
 // the handler returns or panics. Without metadata, extraction leaves ctx
-// unchanged. No explicit span kind is set, so the tracer's default applies.
-func WithUnaryServerInterceptor(tracer trace.Tracer) grpc.UnaryServerInterceptor {
+// unchanged. Additional opts are forwarded to every Tracer.Start call; use
+// trace.WithSpanKind(trace.SpanKindServer) to identify the span as a server.
+// With no options, span creation retains the tracer's defaults.
+func WithUnaryServerInterceptor(tracer trace.Tracer, opts ...trace.SpanStartOption) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		childCtx, span := tracer.Start(extract(ctx, &propagation.TraceContext{}), info.FullMethod)
+		childCtx, span := tracer.Start(extract(ctx, &propagation.TraceContext{}), info.FullMethod, opts...)
 		defer span.End()
 		return handler(childCtx, req)
 	}

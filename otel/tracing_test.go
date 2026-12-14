@@ -86,17 +86,20 @@ func TestNewStreamForwardsContextWithoutInjection(t *testing.T) {
 	}
 }
 
-// recordingTracer captures the exact context and name passed to Tracer.Start.
+// recordingTracer captures the exact context, name and start options passed to
+// Tracer.Start.
 type recordingTracer struct {
 	embedded.Tracer
-	ctx  context.Context
-	name string
-	span *recordingSpan
+	ctx          context.Context
+	name         string
+	startOptions []oteltrace.SpanStartOption
+	span         *recordingSpan
 }
 
-func (t *recordingTracer) Start(ctx context.Context, name string, _ ...oteltrace.SpanStartOption) (context.Context, oteltrace.Span) {
+func (t *recordingTracer) Start(ctx context.Context, name string, opts ...oteltrace.SpanStartOption) (context.Context, oteltrace.Span) {
 	t.ctx = ctx
 	t.name = name
+	t.startOptions = opts
 	t.span = &recordingSpan{}
 	return ctx, t.span
 }
@@ -145,6 +148,30 @@ func TestUnaryServerInterceptorExtractsRemoteParentAndEndsSpan(t *testing.T) {
 	}
 	if !extracted.IsRemote() {
 		t.Error("extracted parent is not marked remote")
+	}
+}
+
+func TestUnaryServerInterceptorForwardsSpanStartOptions(t *testing.T) {
+	tracer := &recordingTracer{}
+	interceptor := WithUnaryServerInterceptor(
+		tracer,
+		oteltrace.WithSpanKind(oteltrace.SpanKindServer),
+		oteltrace.WithNewRoot(),
+	)
+	if _, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/options"}, func(context.Context, any) (any, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("interceptor: %v", err)
+	}
+	config := oteltrace.NewSpanStartConfig(tracer.startOptions...)
+	if config.SpanKind() != oteltrace.SpanKindServer {
+		t.Errorf("span kind = %v, want Server", config.SpanKind())
+	}
+	if !config.NewRoot() {
+		t.Error("WithNewRoot was not forwarded to Tracer.Start")
+	}
+	if tracer.span == nil || tracer.span.ended != 1 {
+		t.Errorf("span End calls = %v, want exactly 1", tracer.span)
 	}
 }
 

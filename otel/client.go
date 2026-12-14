@@ -10,10 +10,8 @@ import (
 	"slices"
 
 	"github.com/vimcoders/grpcx"
-	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 )
 
@@ -85,9 +83,7 @@ func (c *Client) RoundTrip(ctx context.Context, method string, b []byte, opts ..
 		if ok := slices.Contains(v.methods, m); !ok {
 			continue
 		}
-		traceID := trace.SpanFromContext(ctx).SpanContext().TraceID()
-		spanID := trace.SpanFromContext(ctx).SpanContext().SpanID()
-		childCtx := metadata.AppendToContext(ctx, "traceID", traceID.String(), "spanID", spanID.String())
+		childCtx := inject(ctx, &propagation.TraceContext{})
 		return v.cc.RoundTrip(childCtx, method, b, opts...)
 	}
 	for _, v := range c.desc {

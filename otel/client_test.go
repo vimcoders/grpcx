@@ -24,20 +24,25 @@ type fakeConn struct {
 	invoked          []string
 	streams          []string
 	roundTripMethods []string
+	invokeCtx        context.Context
+	streamCtx        context.Context
+	roundTripCtx     context.Context
 	rtCalls          int
 	closes           int
 	err              error
 }
 
 // Invoke implements grpc.ClientConnInterface.
-func (f *fakeConn) Invoke(_ context.Context, method string, _, _ any, _ ...grpc.CallOption) error {
+func (f *fakeConn) Invoke(ctx context.Context, method string, _, _ any, _ ...grpc.CallOption) error {
+	f.invokeCtx = ctx
 	f.invoked = append(f.invoked, method)
 	return f.err
 }
 
 // NewStream records the method and rejects the stream: with a configured error
 // it reports that error, otherwise Unimplemented, since the fake has no stream.
-func (f *fakeConn) NewStream(_ context.Context, _ *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+func (f *fakeConn) NewStream(ctx context.Context, _ *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+	f.streamCtx = ctx
 	f.streams = append(f.streams, method)
 	if f.err == nil {
 		return nil, status.Unimplemented.Err()
@@ -46,7 +51,8 @@ func (f *fakeConn) NewStream(_ context.Context, _ *grpc.StreamDesc, method strin
 }
 
 // RoundTrip implements grpcx.ClientConnInterface.
-func (f *fakeConn) RoundTrip(_ context.Context, method string, _ []byte, _ ...grpcx.CallOption) (grpcx.Buffer, error) {
+func (f *fakeConn) RoundTrip(ctx context.Context, method string, _ []byte, _ ...grpcx.CallOption) (grpcx.Buffer, error) {
+	f.roundTripCtx = ctx
 	f.rtCalls++
 	f.roundTripMethods = append(f.roundTripMethods, method)
 	return nil, f.err

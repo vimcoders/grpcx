@@ -57,9 +57,10 @@ func Pairs(kv ...string) MD {
 	return md
 }
 
-// Get returns the value stored for key and whether the key was present. The
-// lookup lowercases key first, matching how Pairs stores them. A missing key
-// comes back as an empty string and false — never as a typed nil.
+// Get returns the value stored for key. The lookup lowercases key first,
+// matching how Pairs, AppendToContext and Set store keys. A missing key returns
+// an empty string; use a direct map lookup when presence must be distinguished
+// from an explicitly stored empty value.
 func (m MD) Get(key string) string {
 	key = strings.ToLower(key)
 	if v, ok := m[key]; ok {
@@ -68,14 +69,10 @@ func (m MD) Get(key string) string {
 	return ""
 }
 
-// Clone returns a copy of MD or nil if it's nil.
-// It's copied from golang's `http.Header.Clone` implementation:
-// https://cs.opensource.google/go/go/+/refs/tags/go1.23.4:src/net/http/header.go;l=94
+// Clone returns an independent, non-nil copy of m. A nil receiver produces an
+// initialized empty map, so writing to the returned map is safe. The string keys
+// and values themselves are immutable and need no deeper copy.
 func (m MD) Clone() MD {
-	if m == nil {
-		return nil
-	}
-
 	clone := make(MD, len(m))
 	maps.Copy(clone, m)
 	return clone
@@ -83,25 +80,26 @@ func (m MD) Clone() MD {
 
 type metadataKey struct{}
 
-// GetMetadata retrieves metadata from context.Context (previously attached with WithMetadata)
+// GetMetadata retrieves the MD stored in ctx. The returned map is not copied:
+// mutations are visible through every context that carries the same map.
 func GetMetadata(ctx context.Context) (MD, bool) {
 	metadata, ok := ctx.Value(metadataKey{}).(MD)
 	return metadata, ok
 }
 
-// WithMetadata attaches metadata map to a context.Context
+// WithMetadata derives a context carrying md without copying the map. A nil MD
+// is still reported as present by GetMetadata.
 func WithMetadata(ctx context.Context, md MD) context.Context {
 	return context.WithValue(ctx, metadataKey{}, md)
 }
 
-// AppendToContext returns a new context with the provided kv merged
-// with any existing metadata in the context. Please refer to the documentation
-// of Pairs for a description of kv.
+// AppendToContext derives a context with kv merged into its metadata. Keys are
+// lowercased and a repeated key keeps the last value. An odd input count panics.
 //
-// The existing metadata map is cloned before the new pairs are written, so a
-// context derived with AppendToContext never changes the metadata of the
-// context it was built from. A nil MD carried in the context is treated as
-// empty.
+// If ctx already carries metadata, AppendToContext clones the map before writing
+// kv, so the parent context and siblings remain unchanged. Because Clone always
+// initializes its result, a present but nil MD is treated as empty. Without
+// metadata, Pairs allocates the new map directly.
 func AppendToContext(ctx context.Context, kv ...string) context.Context {
 	if len(kv)%2 == 1 {
 		panic(fmt.Sprintf("metadata: AppendToContext got an odd number of input pairs for metadata: %d", len(kv)))
@@ -110,25 +108,24 @@ func AppendToContext(ctx context.Context, kv ...string) context.Context {
 	if !ok {
 		return WithMetadata(ctx, Pairs(kv...))
 	}
-	md = md.Clone()
-	if md == nil {
-		md = make(MD, len(kv)/2)
-	}
+	m := md.Clone()
 	for i := 0; i+1 < len(kv); i += 2 {
-		md[strings.ToLower(kv[i])] = kv[i+1]
+		m[strings.ToLower(kv[i])] = kv[i+1]
 	}
-	return WithMetadata(ctx, md)
+	return WithMetadata(ctx, m)
 }
 
-// Set stores the key-value pair.
-func (md MD) Set(k, v string) {
-	md[k] = v
+// Set stores value under the lowercased key, replacing any previous value. Like
+// every assignment to a nil map, Set on a nil MD panics.
+func (m MD) Set(k, v string) {
+	m[strings.ToLower(k)] = v
 }
 
-// Keys lists the keys stored in this carrier.
-func (md MD) Keys() []string {
-	keys := make([]string, 0, len(md))
-	for k := range md {
+// Keys returns the stored keys in unspecified map iteration order. The returned
+// slice is independent of m.
+func (m MD) Keys() []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
 		keys = append(keys, k)
 	}
 	return keys

@@ -1,7 +1,7 @@
-// Package proxy routes calls by service and method to the connection each
-// service was registered over: RegisterService adds one route per descriptor,
-// and every method that descriptor declares is forwarded to that route's
-// connection.
+// Package otel adds OpenTelemetry context propagation to grpcx's service router.
+// Client.Invoke and Client.RoundTrip inject W3C TraceContext into grpcx metadata
+// before forwarding a matched call. NewStream forwards without injection, while
+// WithUnaryServerInterceptor extracts remote context and starts a handler span.
 package otel
 
 import (
@@ -25,20 +25,19 @@ type CallOption = grpcx.CallOption
 // Buffer is grpcx.Buffer, one frame payload and the right to free it.
 type Buffer = grpcx.Buffer
 
-// desc is one private route: a service name, its bare unary method names and
-// the backend connection. The package no longer exposes a ServiceDesc type.
+// desc is one private route: a service name, its declared method names and the
+// backend connection used for calls that match both.
 type desc struct {
 	name    string
 	methods []string
-	// cc is the backend connection for this route.
-	cc grpcx.RoundTripper
+	cc      grpcx.RoundTripper
 }
 
-// Client is the router: it holds every route and matches a call against them in
-// registration order. Invoke, NewStream, RoundTrip and Close are defined here,
-// so a zero-value Client never delegates to a nil embedded connection. The zero
-// value is usable: RegisterService adds routes to it, and calls made before
-// registration return Unimplemented.
+// Client routes calls by service and method in registration order. Matched
+// Invoke and RoundTrip calls carry an injected W3C TraceContext; NewStream and
+// calls that match no route do not inject. The zero value is usable: it accepts
+// registrations, returns Unimplemented before any route exists, and closes
+// without delegating to a nil connection.
 type Client struct {
 	desc []desc
 }
@@ -72,7 +71,11 @@ func (c *Client) RegisterService(endpoint string, sd *grpc.ServiceDesc, opts ...
 // contained an unknown service; the forwarded method argument is then rewritten
 // to the canonical "/matched-service/method" path while opts pass through
 // unchanged. Ambiguous bare or unknown-service calls resolve by registration
-// order. Empty and unknown methods return Unimplemented.
+// order. Empty and unknown methods return Unimplemented without injection.
+//
+// A matched call injects W3C TraceContext into a clone of the grpcx metadata
+// before forwarding. Existing entries are retained and the parent map is not
+// modified.
 func (c *Client) RoundTrip(ctx context.Context, method string, b []byte, opts ...CallOption) (Buffer, error) {
 	_, m := path.Split(method)
 	_, n := path.Split(path.Dir(method))
@@ -99,8 +102,10 @@ func (c *Client) RoundTrip(ctx context.Context, method string, b []byte, opts ..
 // Invoke forwards a unary call to the route whose descriptor declares
 // fullMethodName, which must be the canonical "/service/method" form: unlike
 // RoundTrip there is no bare-method fallback, so a name without a service prefix
-// never matches. A method no route declares is reported as Unimplemented, the
-// same way RoundTrip reports a framed miss.
+// never matches. A method no route declares is reported as Unimplemented without
+// injection. A matched call injects W3C TraceContext into a clone of the grpcx
+// metadata before forwarding, retaining existing entries without modifying the
+// parent map.
 func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, opts ...grpc.CallOption) error {
 	_, m := path.Split(method)
 	_, n := path.Split(path.Dir(method))
@@ -121,7 +126,8 @@ func (c *Client) Invoke(ctx context.Context, method string, req any, reply any, 
 // method, matched in the canonical "/service/method" form. It is not a blanket
 // rejection: the selected connection decides which descriptor shapes it
 // supports (the transport rejects server streams), and a method no route
-// declares is reported as Unimplemented.
+// declares is reported as Unimplemented. NewStream forwards ctx unchanged and
+// does not inject TraceContext metadata.
 func (c *Client) NewStream(ctx context.Context, sd *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	_, m := path.Split(method)
 	_, n := path.Split(path.Dir(method))

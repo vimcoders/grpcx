@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"testing"
 
 	"github.com/vimcoders/grpcx/metadata"
@@ -120,7 +119,7 @@ func TestUnaryServerInterceptorExtractsRemoteParentAndEndsSpan(t *testing.T) {
 	handlerErr := errors.New("handler failure")
 	handlerCalls := 0
 
-	interceptor := WithUnaryServerInterceptor(tracer, math.MaxUint32)
+	interceptor := WithUnaryServerInterceptor(tracer)
 	reply, err := interceptor(ctx, "request", &grpc.UnaryServerInfo{FullMethod: "/api.EchoService/Echo"}, func(handlerCtx context.Context, req any) (any, error) {
 		handlerCalls++
 		if handlerCtx != tracer.ctx {
@@ -155,7 +154,7 @@ func TestUnaryServerInterceptorExtractsRemoteParentAndEndsSpan(t *testing.T) {
 func TestUnaryServerInterceptorForwardsSpanStartOptions(t *testing.T) {
 	tracer := &recordingTracer{}
 	interceptor := WithUnaryServerInterceptor(
-		tracer, math.MaxUint32,
+		tracer,
 		oteltrace.WithSpanKind(oteltrace.SpanKindServer),
 		oteltrace.WithNewRoot(),
 	)
@@ -178,7 +177,7 @@ func TestUnaryServerInterceptorForwardsSpanStartOptions(t *testing.T) {
 
 func TestUnaryServerInterceptorEndsSpanOnPanic(t *testing.T) {
 	tracer := &recordingTracer{}
-	interceptor := WithUnaryServerInterceptor(tracer, math.MaxUint32)
+	interceptor := WithUnaryServerInterceptor(tracer)
 	defer func() {
 		if recover() == nil {
 			t.Error("handler panic was not propagated")
@@ -197,7 +196,7 @@ func TestUnaryServerInterceptorWithoutMetadataUsesOriginalContext(t *testing.T) 
 	tracer := &recordingTracer{}
 	handlerCalls := 0
 
-	interceptor := WithUnaryServerInterceptor(tracer, math.MaxUint32)
+	interceptor := WithUnaryServerInterceptor(tracer)
 	if _, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/without-metadata"}, func(context.Context, any) (any, error) {
 		handlerCalls++
 		return nil, nil

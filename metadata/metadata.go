@@ -60,12 +60,12 @@ func Pairs(kv ...string) MD {
 // Get returns the value stored for key and whether the key was present. The
 // lookup lowercases key first, matching how Pairs stores them. A missing key
 // comes back as an empty string and false — never as a typed nil.
-func (m MD) Get(key string) (string, bool) {
+func (m MD) Get(key string) string {
 	key = strings.ToLower(key)
 	if v, ok := m[key]; ok {
-		return v, true
+		return v
 	}
-	return "", false
+	return ""
 }
 
 // Clone returns a copy of MD or nil if it's nil.
@@ -87,15 +87,6 @@ type metadataKey struct{}
 func GetMetadata(ctx context.Context) (MD, bool) {
 	metadata, ok := ctx.Value(metadataKey{}).(MD)
 	return metadata, ok
-}
-
-// GetMetadataValue gets a specific metadata value by name from context.Context
-func GetMetadataValue(ctx context.Context, name string) (string, bool) {
-	metadata, ok := GetMetadata(ctx)
-	if !ok {
-		return "", false
-	}
-	return metadata.Get(name)
 }
 
 // WithMetadata attaches metadata map to a context.Context
@@ -127,4 +118,18 @@ func AppendToContext(ctx context.Context, kv ...string) context.Context {
 		md[strings.ToLower(kv[i])] = kv[i+1]
 	}
 	return WithMetadata(ctx, md)
+}
+
+// Set stores the key-value pair.
+func (md MD) Set(k, v string) {
+	md[k] = v
+}
+
+// Keys lists the keys stored in this carrier.
+func (md MD) Keys() []string {
+	keys := make([]string, 0, len(md))
+	for k := range md {
+		keys = append(keys, k)
+	}
+	return keys
 }

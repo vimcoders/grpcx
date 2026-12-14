@@ -26,7 +26,7 @@ func WithUnaryServerInterceptor(tracer trace.Tracer, opts ...trace.SpanStartOpti
 	}
 }
 
-// WithUnaryServerInterceptor wraps a unary handler with an OpenTelemetry span
+// WithUnaryServerLimInterceptor wraps a unary handler with an OpenTelemetry span
 // named info.FullMethod. It extracts W3C TraceContext from grpcx metadata when
 // present, starts the span with the resulting context, and ends the span after
 // the handler returns or panics. Without metadata, extraction leaves ctx

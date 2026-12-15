@@ -1,3 +1,5 @@
+// Package otel connects grpcx metadata to OpenTelemetry propagation and provides
+// unary client/server interceptors with optional rate limiting.
 package otel
 
 import (

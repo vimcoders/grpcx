@@ -3,6 +3,7 @@ package otel
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/vimcoders/grpcx"
@@ -145,6 +146,24 @@ func TestUnaryClientInterceptorInjectsMetadataAndForwardsCall(t *testing.T) {
 	}
 }
 
+// orderedPropagator writes mixed-case and duplicate keys in a known order.
+type orderedPropagator struct{}
+
+func (orderedPropagator) Inject(_ context.Context, carrier propagation.TextMapCarrier) {
+	carrier.Set("Z-Key", "first")
+	carrier.Set("A-Key", "second")
+	carrier.Set("Z-Key", "last")
+}
+
+func (orderedPropagator) Extract(ctx context.Context, _ propagation.TextMapCarrier) context.Context {
+	return ctx
+}
+
+func (orderedPropagator) Fields() []string { return []string{"Z-Key", "A-Key"} }
+
+var _ propagation.TextMapCarrier = (*Metadatas)(nil)
+var _ propagation.TextMapPropagator = orderedPropagator{}
+
 func TestWithCallOptionsInjectsTraceMetadata(t *testing.T) {
 	ctx := trace.ContextWithSpanContext(context.Background(), testSpanContext(false))
 	option := WithCallOptions(ctx, &propagation.TraceContext{})
@@ -152,6 +171,16 @@ func TestWithCallOptionsInjectsTraceMetadata(t *testing.T) {
 	grpcx.MergeCallOptions(header, option)
 	if len(header.Metadatas) != 2 || header.Metadatas[0] != "traceparent" || header.Metadatas[1] == "" {
 		t.Errorf("CallOptions metadata = %v, want one non-empty traceparent pair", header.Metadatas)
+	}
+}
+
+func TestWithCallOptionsPreservesInjectionOrderAndDuplicateKeys(t *testing.T) {
+	option := WithCallOptions(context.Background(), orderedPropagator{})
+	header := &api.CallOptions{}
+	grpcx.MergeCallOptions(header, option)
+	want := []string{"Z-Key", "first", "A-Key", "second", "Z-Key", "last"}
+	if !slices.Equal(header.Metadatas, want) {
+		t.Errorf("CallOptions metadata = %v, want %v", header.Metadatas, want)
 	}
 }
 

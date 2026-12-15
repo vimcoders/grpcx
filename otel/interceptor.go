@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/vimcoders/grpcx"
-	"github.com/vimcoders/grpcx/metadata"
 	"github.com/vimcoders/grpcx/status"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -69,18 +68,28 @@ func WithUnaryClientLimInterceptor(burst int) grpcx.UnaryClientInterceptor {
 	}
 }
 
-// WithCallOptions injects propagation fields from ctx into a fresh metadata map
-// and flattens that map into a grpcx CallOptions key/value slice. It does not read
-// or mutate metadata already attached to ctx. Map iteration leaves pair order
-// unspecified; metadata keys retain their lowercased wire form.
+// WithCallOptions injects propagation fields from ctx into an insertion-ordered
+// metadata carrier and returns its key/value pairs as a grpcx CallOptions. Each
+// Set call appends one pair, so pair order and duplicate keys are preserved.
+// The propagator supplies keys verbatim; this function neither reads nor mutates
+// metadata already attached to ctx.
 func WithCallOptions(ctx context.Context, propagators propagation.TextMapPropagator) grpcx.CallOption {
-	md := make(metadata.MD)
+	var md Metadatas
 	propagators.Inject(ctx, &md)
-	var metadatas []string
-	for k, v := range md {
-		metadatas = append(metadatas, k, v)
-	}
 	return &grpcx.CallOptions{
-		Metadatas: metadatas,
+		Metadatas: md.metadatas,
 	}
+}
+
+// Metadatas is a TextMapCarrier that records Set calls as ordered key/value
+// pairs. Set only appends to that slice. Get and Keys are promoted from the
+// embedded TextMapCarrier; a zero-value Metadatas is therefore write-only.
+type Metadatas struct {
+	metadatas []string
+	propagation.TextMapCarrier
+}
+
+// Set appends one key/value pair without normalizing or replacing earlier keys.
+func (x *Metadatas) Set(k, v string) {
+	x.metadatas = append(x.metadatas, k, v)
 }

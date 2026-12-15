@@ -77,19 +77,6 @@ func WithCallOptions(ctx context.Context, propagators propagation.TextMapPropaga
 	var md Metadatas
 	propagators.Inject(ctx, &md)
 	return &grpcx.CallOptions{
-		Metadatas: md.metadatas,
+		Metadatas: md.Metadatas,
 	}
-}
-
-// Metadatas is a TextMapCarrier that records Set calls as ordered key/value
-// pairs. Set only appends to that slice. Get and Keys are promoted from the
-// embedded TextMapCarrier; a zero-value Metadatas is therefore write-only.
-type Metadatas struct {
-	metadatas []string
-	propagation.TextMapCarrier
-}
-
-// Set appends one key/value pair without normalizing or replacing earlier keys.
-func (x *Metadatas) Set(k, v string) {
-	x.metadatas = append(x.metadatas, k, v)
 }

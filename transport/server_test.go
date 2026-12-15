@@ -237,7 +237,7 @@ func TestDescHandlePassesMetadataToHandler(t *testing.T) {
 					return nil, err
 				}
 				pairs, ok := metadata.GetMetadata(ctx)
-				if !ok || pairs["request-key"] != "request-value" {
+				if !ok || pairs.Get("request-key") != "request-value" {
 					return nil, errors.New("request metadata missing")
 				}
 				return &api.EchoResponse{Message: "metadata"}, nil

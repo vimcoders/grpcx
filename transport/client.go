@@ -195,9 +195,7 @@ func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientSt
 		in.Timeout = time.Until(dl).Milliseconds()
 	}
 	if medatas, ok := metadata.GetMetadata(ctx); ok {
-		for k, v := range medatas {
-			in.Metadatas = append(in.Metadatas, k, v)
-		}
+		in.Metadatas = medatas
 	}
 	MergeCallOptions(in, opts...)
 	s := clientStream{
@@ -247,9 +245,7 @@ func (c *client) createStream(ctx context.Context, method string, opts ...CallOp
 		EncodingName:   encoding.Name,
 	}
 	if medatas, ok := metadata.GetMetadata(ctx); ok {
-		for k, v := range medatas {
-			in.Metadatas = append(in.Metadatas, k, v)
-		}
+		in.Metadatas = medatas
 	}
 	MergeCallOptions(in, opts...)
 	s := clientStream{

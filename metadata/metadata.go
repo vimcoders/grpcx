@@ -19,13 +19,12 @@ package metadata
 import (
 	"context"
 	"fmt"
-	"maps"
-	"strings"
+	"slices"
 )
 
 // MD is the metadata type: string keys mapped to string values, carried in the
 // request header.
-type MD map[string]string
+type MD []string
 
 // ParsePairs returns an MD formed by the mapping of key, value ... It rejects
 // an odd input count instead of panicking, so callers handling untrusted input
@@ -39,11 +38,7 @@ func ParsePairs(kv ...string) (MD, error) {
 	if len(kv)%2 == 1 {
 		return nil, fmt.Errorf("metadata: odd number of key/value inputs: %d", len(kv))
 	}
-	md := make(MD, len(kv)/2)
-	for i := 0; i+1 < len(kv); i += 2 {
-		md[strings.ToLower(kv[i])] = kv[i+1]
-	}
-	return md, nil
+	return kv, nil
 }
 
 // Pairs returns an MD formed by the mapping of key, value ... It preserves the
@@ -61,20 +56,34 @@ func Pairs(kv ...string) MD {
 // matching how Pairs, AppendToContext and Set store keys. A missing key returns
 // an empty string; use a direct map lookup when presence must be distinguished
 // from an explicitly stored empty value.
-func (m MD) Get(key string) string {
-	key = strings.ToLower(key)
-	if v, ok := m[key]; ok {
-		return v
+func (md MD) Get(k string) string {
+	for i := 0; i < len(md); i += 2 {
+		if k != md[i] {
+			continue
+		}
+		return md[i+1]
 	}
 	return ""
+}
+
+// Keys returns the value stored for keys.
+func (md MD) Keys() []string {
+	var k []string
+	for i := 0; i < len(md); i += 2 {
+		if ok := slices.Contains(k, md[i]); ok {
+			continue
+		}
+		k = append(k, md[i])
+	}
+	return k
 }
 
 // Clone returns an independent, non-nil copy of m. A nil receiver produces an
 // initialized empty map, so writing to the returned map is safe. The string keys
 // and values themselves are immutable and need no deeper copy.
-func (m MD) Clone() MD {
-	clone := make(MD, len(m))
-	maps.Copy(clone, m)
+func (md MD) Clone() MD {
+	clone := make(MD, len(md))
+	copy(clone, md)
 	return clone
 }
 
@@ -108,25 +117,5 @@ func AppendToContext(ctx context.Context, kv ...string) context.Context {
 	if !ok {
 		return WithMetadata(ctx, Pairs(kv...))
 	}
-	m := md.Clone()
-	for i := 0; i+1 < len(kv); i += 2 {
-		m[strings.ToLower(kv[i])] = kv[i+1]
-	}
-	return WithMetadata(ctx, m)
-}
-
-// Set stores value under the lowercased key, replacing any previous value. Like
-// every assignment to a nil map, Set on a nil MD panics.
-func (m MD) Set(k, v string) {
-	m[strings.ToLower(k)] = v
-}
-
-// Keys returns the stored keys in unspecified map iteration order. The returned
-// slice is independent of m.
-func (m MD) Keys() []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	return keys
+	return WithMetadata(ctx, append(md.Clone(), kv...))
 }

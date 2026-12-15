@@ -73,7 +73,7 @@ func TestClientAllocatesDisjointIDs(t *testing.T) {
 func TestClientUnaryContextAndMetadata(t *testing.T) {
 	c, _ := newTestClient()
 	defer func() { _ = c.Close() }()
-	ctx := metadata.WithMetadata(context.Background(), map[string]string{"request-key": "request-value"})
+	ctx := metadata.WithMetadata(context.Background(), metadata.MD{"request-key", "request-value"})
 	s, err := c.createUnary(ctx, &CallOptions{StreamID: 99, FullMethodName: "/explicit"})
 	if err != nil {
 		t.Fatalf("createUnary: %v", err)

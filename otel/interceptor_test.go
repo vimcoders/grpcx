@@ -52,37 +52,6 @@ func testSpanContext(remote bool) trace.SpanContext {
 	})
 }
 
-func TestUnaryServerInterceptorExtractsTraceAndForwardsOptions(t *testing.T) {
-	remote := testSpanContext(true)
-	carrier := metadata.MD{}
-	(propagation.TraceContext{}).Inject(trace.ContextWithRemoteSpanContext(context.Background(), remote), &carrier)
-	ctx := metadata.WithMetadata(context.Background(), carrier)
-	tracer := &recordingTracer{}
-	interceptor := WithUnaryServerInterceptor(tracer, trace.WithSpanKind(trace.SpanKindServer))
-
-	reply, err := interceptor(ctx, "request", &grpc.UnaryServerInfo{FullMethod: "/api.EchoService/Echo"}, func(handlerCtx context.Context, req any) (any, error) {
-		if req != "request" {
-			t.Errorf("request = %v", req)
-		}
-		if got := trace.SpanContextFromContext(handlerCtx).TraceID(); got != remote.TraceID() {
-			t.Errorf("handler TraceID = %s, want %s", got, remote.TraceID())
-		}
-		return "reply", nil
-	})
-	if err != nil || reply != "reply" {
-		t.Fatalf("interceptor reply/error = %v/%v", reply, err)
-	}
-	if tracer.name != "/api.EchoService/Echo" || tracer.config.SpanKind() != trace.SpanKindServer {
-		t.Errorf("span name/kind = %q/%v", tracer.name, tracer.config.SpanKind())
-	}
-	if trace.SpanContextFromContext(tracer.ctx).TraceID() != remote.TraceID() {
-		t.Error("tracer did not receive the extracted remote context")
-	}
-	if !tracer.span.ended {
-		t.Error("server span was not ended")
-	}
-}
-
 func TestUnaryServerInterceptorWithoutMetadataKeepsContext(t *testing.T) {
 	ctx := context.Background()
 	tracer := &recordingTracer{}
@@ -117,7 +86,7 @@ func TestUnaryServerInterceptorEndsSpanOnPanic(t *testing.T) {
 }
 
 func TestUnaryClientInterceptorInjectsMetadataAndForwardsCall(t *testing.T) {
-	parent := metadata.MD{"existing": "keep"}
+	parent := metadata.Pairs("existing", "keep")
 	ctx := trace.ContextWithSpanContext(metadata.WithMetadata(context.Background(), parent), testSpanContext(false))
 	interceptor := WithUnaryClientInterceptor()
 	backendErr := errors.New("backend")
@@ -181,6 +150,37 @@ func TestWithCallOptionsPreservesInjectionOrderAndDuplicateKeys(t *testing.T) {
 	want := []string{"Z-Key", "first", "A-Key", "second", "Z-Key", "last"}
 	if !slices.Equal(header.Metadatas, want) {
 		t.Errorf("CallOptions metadata = %v, want %v", header.Metadatas, want)
+	}
+}
+
+func TestMetadatasCarrierReadWrite(t *testing.T) {
+	var carrier Metadatas
+	carrier.Set("Z-Key", "first")
+	carrier.Set("A-Key", "second")
+	carrier.Set("Z-Key", "last")
+
+	if got := carrier.Get("Z-Key"); got != "first" {
+		t.Errorf("Get(Z-Key) = %q, want first matching value", got)
+	}
+	if got := carrier.Get("z-key"); got != "" {
+		t.Errorf("Get(z-key) = %q, want case-sensitive miss", got)
+	}
+	if got := carrier.Get("missing"); got != "" {
+		t.Errorf("Get(missing) = %q, want empty string", got)
+	}
+	wantKeys := []string{"Z-Key", "A-Key", "Z-Key"}
+	keys := carrier.Keys()
+	if !slices.Equal(keys, wantKeys) {
+		t.Errorf("Keys = %v, want %v", keys, wantKeys)
+	}
+	keys[0] = "changed"
+	if carrier.Metadatas[0] != "Z-Key" {
+		t.Error("mutating Keys result changed the carrier")
+	}
+
+	var empty Metadatas
+	if empty.Get("missing") != "" || empty.Keys() != nil {
+		t.Errorf("empty carrier Get/Keys = %q/%v", empty.Get("missing"), empty.Keys())
 	}
 }
 

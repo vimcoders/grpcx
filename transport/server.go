@@ -253,7 +253,7 @@ func (sd desc) Handle(ctx context.Context, b mem.Buffer, opts *api.CallOptions) 
 		return &api.Empty{}, info, nil
 	}
 	timeout := min(cmp.Or(time.Duration(opts.Timeout)*time.Millisecond, sd.timeout, defaultTimeout), defaultTimeout)
-	timeoutCtx, cancel := context.WithTimeout(metadata.WithMetadata(ctx, metadatas), timeout)
+	timeoutCtx, cancel := context.WithTimeout(metadata.AppendToContext(ctx, metadatas...), timeout)
 	defer cancel()
 	// An empty subtype resolves to encoding.Name. Lookup falls back to protobuf
 	// for unknown names, so decoding remains symmetric with sender.send.

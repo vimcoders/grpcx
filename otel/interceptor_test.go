@@ -162,7 +162,7 @@ func TestUnaryClientLimiterRejectsBeforeInvoke(t *testing.T) {
 		calls++
 		return nil
 	}}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		err := interceptor(context.Background(), api.EchoService_Echo_FullMethodName, nil, nil, conn)
 		if i == 0 && err != nil {
 			t.Fatalf("first limited call: %v", err)
@@ -184,7 +184,7 @@ func TestUnaryServerLimiterRejectsHandlerAndEndsSpans(t *testing.T) {
 		handlerCalls++
 		return "ok", nil
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		_, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{}, handler)
 		if i == 0 && err != nil {
 			t.Fatalf("first limited call: %v", err)

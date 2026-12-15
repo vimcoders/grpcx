@@ -67,6 +67,40 @@ func TestUnaryServerInterceptorWithoutMetadataKeepsContext(t *testing.T) {
 	}
 }
 
+func TestUnaryServerInterceptorExtractsRemoteTraceContext(t *testing.T) {
+	remote := testSpanContext(true)
+	var carrier Metadatas
+	(&propagation.TraceContext{}).Inject(trace.ContextWithSpanContext(context.Background(), remote), &carrier)
+	if carrier.Get("traceparent") == "" {
+		t.Fatal("propagator did not inject traceparent")
+	}
+	ctx := metadata.WithMetadata(context.Background(), carrier.MD)
+	tracer := &recordingTracer{}
+	interceptor := WithUnaryServerInterceptor(tracer, trace.WithSpanKind(trace.SpanKindServer))
+	result, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: api.EchoService_Echo_FullMethodName}, func(handlerCtx context.Context, _ any) (any, error) {
+		if handlerCtx != tracer.ctx {
+			t.Error("handler context differs from the traced context")
+		}
+		return "ok", nil
+	})
+	if err != nil || result != "ok" {
+		t.Errorf("interceptor result/error = %v/%v, want ok/nil", result, err)
+	}
+	if tracer.name != api.EchoService_Echo_FullMethodName {
+		t.Errorf("span name = %q, want full method", tracer.name)
+	}
+	if tracer.config.SpanKind() != trace.SpanKindServer {
+		t.Errorf("span kind = %v, want server", tracer.config.SpanKind())
+	}
+	got := trace.SpanContextFromContext(tracer.ctx)
+	if !got.IsRemote() || got.TraceID() != remote.TraceID() {
+		t.Errorf("extracted span context = %v, want remote parent %v", got, remote)
+	}
+	if !tracer.span.ended {
+		t.Error("span was not ended after the handler returned")
+	}
+}
+
 func TestUnaryServerInterceptorEndsSpanOnPanic(t *testing.T) {
 	tracer := &recordingTracer{}
 	interceptor := WithUnaryServerInterceptor(tracer)

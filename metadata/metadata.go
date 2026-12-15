@@ -22,18 +22,21 @@ import (
 	"slices"
 )
 
-// MD is the metadata type: string keys mapped to string values, carried in the
-// request header.
+// MD is the metadata type: an ordered key/value pair slice carried in the
+// request header, with the key at even indexes and its value at the following
+// odd index. Duplicate keys are allowed, so lookup order matters: Get returns
+// the first pair whose key matches exactly.
 type MD []string
 
-// ParsePairs returns an MD formed by the mapping of key, value ... It rejects
-// an odd input count instead of panicking, so callers handling untrusted input
-// can turn the error into a protocol response.
+// ParsePairs returns an MD holding kv as given. It rejects an odd input count
+// instead of panicking, so callers handling untrusted input can turn the error
+// into a protocol response.
 //
-// Keys are lowercased as they are stored; the value is kept verbatim. No
-// character set is enforced here, and a key beginning with "grpc-" is stored like
-// any other: the header is grpcx's own, so the gRPC reserved-prefix rule does not
-// apply. A repeated key keeps the last value.
+// No normalization is applied: keys keep their case, duplicate keys are all
+// retained in input order, values are stored verbatim, and a key beginning with
+// "grpc-" is stored like any other because the header is grpcx's own. The
+// returned MD aliases kv rather than copying it, so the caller must not reuse
+// kv afterwards.
 func ParsePairs(kv ...string) (MD, error) {
 	if len(kv)%2 == 1 {
 		return nil, fmt.Errorf("metadata: odd number of key/value inputs: %d", len(kv))
@@ -52,21 +55,24 @@ func Pairs(kv ...string) MD {
 	return md
 }
 
-// Get returns the value stored for key. The lookup lowercases key first,
-// matching how Pairs, AppendToContext and Set store keys. A missing key returns
-// an empty string; use a direct map lookup when presence must be distinguished
-// from an explicitly stored empty value.
+// Get returns the value of the first pair whose key equals k exactly. The
+// comparison is case-sensitive and does not normalize k, so a caller storing
+// mixed-case keys must query them with the same spelling. A missing key returns
+// an empty string, which is indistinguishable from a stored empty value. A
+// trailing key without a value, possible only when MD is built directly rather
+// than with ParsePairs, is also treated as a miss instead of panicking.
 func (md MD) Get(k string) string {
-	for i := 0; i < len(md); i += 2 {
-		if k != md[i] {
-			continue
+	for i := 0; i+1 < len(md); i += 2 {
+		if k == md[i] {
+			return md[i+1]
 		}
-		return md[i+1]
 	}
 	return ""
 }
 
-// Keys returns the value stored for keys.
+// Keys returns each distinct key once, in first-appearance order, so duplicates
+// are collapsed rather than repeated. The returned slice is newly allocated and
+// does not share storage with md.
 func (md MD) Keys() []string {
 	var k []string
 	for i := 0; i < len(md); i += 2 {
@@ -78,9 +84,9 @@ func (md MD) Keys() []string {
 	return k
 }
 
-// Clone returns an independent, non-nil copy of m. A nil receiver produces an
-// initialized empty map, so writing to the returned map is safe. The string keys
-// and values themselves are immutable and need no deeper copy.
+// Clone returns an independent copy of md with the same length and capacity.
+// A nil receiver produces an empty, non-nil MD, so the result is always safe to
+// append to. The strings themselves are immutable and need no deeper copy.
 func (md MD) Clone() MD {
 	clone := make(MD, len(md))
 	copy(clone, md)
@@ -89,8 +95,10 @@ func (md MD) Clone() MD {
 
 type metadataKey struct{}
 
-// GetMetadata retrieves the MD stored in ctx. The returned map is not copied:
-// mutations are visible through every context that carries the same map.
+// GetMetadata retrieves the MD stored in ctx. The returned slice is not copied:
+// it aliases the stored pairs, so appending within capacity or mutating an
+// element is visible through every context carrying the same MD. A nil MD stored
+// by WithMetadata is still reported present.
 func GetMetadata(ctx context.Context) (MD, bool) {
 	metadata, ok := ctx.Value(metadataKey{}).(MD)
 	return metadata, ok
@@ -102,13 +110,15 @@ func WithMetadata(ctx context.Context, md MD) context.Context {
 	return context.WithValue(ctx, metadataKey{}, md)
 }
 
-// AppendToContext derives a context with kv merged into its metadata. Keys are
-// lowercased and a repeated key keeps the last value. An odd input count panics.
+// AppendToContext derives a context whose metadata is md followed by kv,
+// preserving order and duplicates rather than replacing existing pairs. Keys are
+// not normalized and values are kept verbatim; when a key now appears twice, Get
+// still reports the earlier value.
 //
-// If ctx already carries metadata, AppendToContext clones the map before writing
-// kv, so the parent context and siblings remain unchanged. Because Clone always
-// initializes its result, a present but nil MD is treated as empty. Without
-// metadata, Pairs allocates the new map directly.
+// If ctx already carries metadata, AppendToContext clones that slice before
+// appending, so the parent context and its siblings keep their original pairs.
+// A present but nil MD is therefore treated as empty. Without metadata, kv is
+// stored directly by Pairs. An odd input count panics.
 func AppendToContext(ctx context.Context, kv ...string) context.Context {
 	if len(kv)%2 == 1 {
 		panic(fmt.Sprintf("metadata: AppendToContext got an odd number of input pairs for metadata: %d", len(kv)))

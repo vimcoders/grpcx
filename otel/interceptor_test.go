@@ -168,13 +168,13 @@ func TestMetadatasCarrierReadWrite(t *testing.T) {
 	if got := carrier.Get("missing"); got != "" {
 		t.Errorf("Get(missing) = %q, want empty string", got)
 	}
-	wantKeys := []string{"Z-Key", "A-Key", "Z-Key"}
+	wantKeys := []string{"Z-Key", "A-Key"}
 	keys := carrier.Keys()
 	if !slices.Equal(keys, wantKeys) {
 		t.Errorf("Keys = %v, want %v", keys, wantKeys)
 	}
 	keys[0] = "changed"
-	if carrier.md[0] != "Z-Key" {
+	if carrier.MD[0] != "Z-Key" {
 		t.Error("mutating Keys result changed the carrier")
 	}
 

@@ -77,6 +77,6 @@ func WithCallOptions(ctx context.Context, propagators propagation.TextMapPropaga
 	var md Metadatas
 	propagators.Inject(ctx, &md)
 	return &grpcx.CallOptions{
-		Metadatas: md.md,
+		Metadatas: md.MD,
 	}
 }

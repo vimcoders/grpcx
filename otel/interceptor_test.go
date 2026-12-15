@@ -174,7 +174,7 @@ func TestMetadatasCarrierReadWrite(t *testing.T) {
 		t.Errorf("Keys = %v, want %v", keys, wantKeys)
 	}
 	keys[0] = "changed"
-	if carrier.Metadatas[0] != "Z-Key" {
+	if carrier.md[0] != "Z-Key" {
 		t.Error("mutating Keys result changed the carrier")
 	}
 

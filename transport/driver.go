@@ -49,10 +49,12 @@ const (
 	defaultKeepalive = 3 * defaultTimeout
 )
 
-// RoundTripper is the client-side transport: it dispatches unary RPCs and
-// creates supported client streams. Health checks use Invoke through the
-// generated HealthService client. Implementations are safe for concurrent use.
-type RoundTripper interface {
+// ClientConnInterface is the client-side connection: it dispatches unary RPCs,
+// creates supported client streams, and embeds grpc.ClientConnInterface so an
+// interceptor can forward a call straight to it. Health checks use Invoke
+// through the generated HealthService client. Implementations are safe for
+// concurrent use.
+type ClientConnInterface interface {
 	// RoundTrip sends method in the request header and p as one payload frame on
 	// a fresh stream. The explicit method is authoritative: later CallOptions
 	// cannot replace it. The reply Buffer is owned and freed by the caller, while

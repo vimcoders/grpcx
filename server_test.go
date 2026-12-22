@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/transport"
 
@@ -114,6 +115,86 @@ func TestListenAndServeServesEcho(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ListenAndServe did not return after cancel")
+	}
+}
+
+// testCodec is a named codec the option test registers under its own subtype, so
+// the assertion cannot collide with the built-in proto entry.
+type testCodec struct{ name string }
+
+// Name implements encoding.Codec.
+func (c testCodec) Name() string { return c.name }
+
+// Marshal implements encoding.Codec; the option test never encodes through it.
+func (testCodec) Marshal(any) ([]byte, error) { return nil, nil }
+
+// Unmarshal implements encoding.Codec; the option test never decodes through it.
+func (testCodec) Unmarshal([]byte, any) error { return nil }
+
+// TestServerOptionsForwardToTransport covers the four ServerOption wrappers: each
+// one is applied to the transport defaults it aliases, so the codec lands in the
+// process-wide registry and the timeouts are accepted alongside it.
+func TestServerOptionsForwardToTransport(t *testing.T) {
+	codec := testCodec{name: "grpcx-server-option-test"}
+	transport.DefaultServerOptions(
+		UnaryServerInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			return handler(ctx, req)
+		}),
+		WithServerCodec(codec),
+		WithServerReadTimeout(time.Minute),
+		WithServerWriteTimeout(time.Minute),
+	)
+	if got := encoding.GetCodec(codec.name).Name(); got != codec.name {
+		t.Errorf("GetCodec(%q).Name() = %q, want the codec the option registered", codec.name, got)
+	}
+
+	// A zero duration restores the transport defaults rather than clearing the
+	// deadlines, so it must be accepted the same way.
+	transport.DefaultServerOptions(
+		WithServerReadTimeout(0),
+		WithServerWriteTimeout(0),
+	)
+}
+
+// TestUnaryServerInterceptorRunsAroundTheCall covers the option end to end: the
+// interceptor installed at construction sees the call and hands it to the
+// handler, so the reply still travels back to the caller.
+func TestUnaryServerInterceptorRunsAroundTheCall(t *testing.T) {
+	methods := make(chan string, 1)
+	s := NewServer(UnaryServerInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		methods <- info.FullMethod
+		return handler(ctx, req)
+	}))
+	s.RegisterService(&api.EchoService_ServiceDesc, &echoImpl{})
+
+	ctx := t.Context()
+	addr := freeAddr(t)
+	errs := make(chan error, 1)
+	go func() { errs <- s.ListenAndServe(ctx, addr) }()
+
+	waitForPort(t, addr)
+	cli, err := DialContext(ctx, addr)
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	var resp api.EchoResponse
+	callCtx, callCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer callCancel()
+	if err := cli.Invoke(callCtx, api.EchoService_Echo_FullMethodName, &api.EchoRequest{Message: "hi"}, &resp); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if resp.Message != "hi!" {
+		t.Errorf("reply = %q, want hi!", resp.Message)
+	}
+	select {
+	case got := <-methods:
+		if got != api.EchoService_Echo_FullMethodName {
+			t.Errorf("interceptor saw %q, want the full method", got)
+		}
+	default:
+		t.Error("interceptor did not run")
 	}
 }
 

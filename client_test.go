@@ -3,6 +3,7 @@ package grpcx
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// testBuffer is a Buffer over bytes no pool owns, so a fake transport can hand a
+// testBuffer is a Buffer over bytes no pool owns, so a fake connection can hand a
 // reply back without reaching into the transport package.
 type testBuffer struct{ data []byte }
 
@@ -26,9 +27,9 @@ func (b *testBuffer) Free() {}
 // ReadOnlyData returns the bytes.
 func (b *testBuffer) ReadOnlyData() []byte { return b.data }
 
-// fakeRoundTripper stands in for a dialed transport: every method the client can
+// fakeClientConn stands in for a dialed connection: every method the client can
 // reach is a hook, so a test decides what the call sees.
-type fakeRoundTripper struct {
+type fakeClientConn struct {
 	roundTrip func(context.Context, string, []byte, ...transport.CallOption) (mem.Buffer, error)
 	invoke    func(context.Context, string, any, any, ...grpc.CallOption) error
 	newStream func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error)
@@ -36,7 +37,7 @@ type fakeRoundTripper struct {
 }
 
 // RoundTrip runs the hook.
-func (f *fakeRoundTripper) RoundTrip(ctx context.Context, method string, b []byte, opts ...transport.CallOption) (mem.Buffer, error) {
+func (f *fakeClientConn) RoundTrip(ctx context.Context, method string, b []byte, opts ...transport.CallOption) (mem.Buffer, error) {
 	if f.roundTrip == nil {
 		return nil, status.Unimplemented.Err()
 	}
@@ -44,7 +45,7 @@ func (f *fakeRoundTripper) RoundTrip(ctx context.Context, method string, b []byt
 }
 
 // Invoke runs the hook.
-func (f *fakeRoundTripper) Invoke(ctx context.Context, method string, req, reply any, opts ...grpc.CallOption) error {
+func (f *fakeClientConn) Invoke(ctx context.Context, method string, req, reply any, opts ...grpc.CallOption) error {
 	if f.invoke == nil {
 		return status.Unimplemented.Err()
 	}
@@ -52,7 +53,7 @@ func (f *fakeRoundTripper) Invoke(ctx context.Context, method string, req, reply
 }
 
 // NewStream runs the hook, or reports Unimplemented when none is set.
-func (f *fakeRoundTripper) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+func (f *fakeClientConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	if f.newStream == nil {
 		return nil, status.Unimplemented.Err()
 	}
@@ -60,22 +61,22 @@ func (f *fakeRoundTripper) NewStream(ctx context.Context, desc *grpc.StreamDesc,
 }
 
 // Close records the call.
-func (f *fakeRoundTripper) Close() error {
+func (f *fakeClientConn) Close() error {
 	f.closed = true
 	return nil
 }
 
-// fakePicker stands in for the balancer: it answers every pick with one transport
-// or with an error, and records its own close.
+// fakePicker stands in for the balancer: it answers every pick with one
+// connection or with an error, and records its own close.
 type fakePicker struct {
-	rt     transport.RoundTripper
+	rt     transport.ClientConnInterface
 	err    error
 	picks  int
 	closed bool
 }
 
 // Pick returns the configured answer.
-func (p *fakePicker) Pick(context.Context, balancer.PickInfo) (transport.RoundTripper, error) {
+func (p *fakePicker) Pick(context.Context, balancer.PickInfo) (transport.ClientConnInterface, error) {
 	p.picks++
 	if p.err != nil {
 		return nil, p.err
@@ -94,8 +95,8 @@ func (p *fakePicker) Close() error {
 
 // passThrough is the default unary interceptor: it hands the call straight to the
 // connection Invoke passes it.
-var passThrough UnaryClientInterceptor = func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
-	return invoke.Invoke(ctx, method, req, reply, opts...)
+var passThrough UnaryClientInterceptor = func(ctx context.Context, method string, req, reply any, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+	return cc.Invoke(ctx, method, req, reply, opts...)
 }
 
 // TestMergeCallOptionsFollowsTheOrder covers the re-export: it is the transport
@@ -149,7 +150,7 @@ func TestMergeCallOptionsSubstitutesNoDefault(t *testing.T) {
 // the client field Invoke reads.
 func TestWithUnaryClientInterceptorStoresTheInterceptor(t *testing.T) {
 	called := false
-	i := func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+	i := func(ctx context.Context, method string, req, reply any, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
 		called = true
 		return nil
 	}
@@ -182,7 +183,7 @@ func TestOptionsAppendTransportOptions(t *testing.T) {
 // options.
 func TestInvokeHandsTheCallToTheInterceptor(t *testing.T) {
 	var sawMethod string
-	rt := &fakeRoundTripper{
+	rt := &fakeClientConn{
 		invoke: func(_ context.Context, method string, req, reply any, _ ...grpc.CallOption) error {
 			sawMethod = method
 			*(reply.(*api.EchoResponse)) = api.EchoResponse{Message: "reply"}
@@ -234,7 +235,7 @@ func TestInvokeReportsAPickFailure(t *testing.T) {
 func TestRoundTripHandsTheFrameToThePicker(t *testing.T) {
 	var sawBody []byte
 	var sawMethod string
-	rt := &fakeRoundTripper{
+	rt := &fakeClientConn{
 		roundTrip: func(_ context.Context, method string, b []byte, opts ...transport.CallOption) (mem.Buffer, error) {
 			sawBody = append([]byte(nil), b...)
 			sawMethod = method
@@ -276,7 +277,7 @@ func TestRoundTripReportsAPickFailure(t *testing.T) {
 // TestNewStreamPropagatesTransportRejection verifies that a picked transport's
 // descriptor rejection is returned unchanged to the caller.
 func TestNewStreamPropagatesTransportRejection(t *testing.T) {
-	c := &client{Picker: &fakePicker{rt: &fakeRoundTripper{}}}
+	c := &client{Picker: &fakePicker{rt: &fakeClientConn{}}}
 
 	_, err := c.NewStream(context.Background(), &grpc.StreamDesc{}, "/m")
 	if err == nil {
@@ -290,7 +291,7 @@ func TestNewStreamPropagatesTransportRejection(t *testing.T) {
 // TestCloseClosesThePicker covers teardown: the picker's close is what stops the
 // keepalive loop, so the client has nothing else to release.
 func TestCloseClosesThePicker(t *testing.T) {
-	p := &fakePicker{rt: &fakeRoundTripper{}}
+	p := &fakePicker{rt: &fakeClientConn{}}
 	c := &client{Picker: p}
 
 	if err := c.Close(); err != nil {
@@ -299,21 +300,24 @@ func TestCloseClosesThePicker(t *testing.T) {
 	if !p.closed {
 		t.Error("Close did not reach the picker")
 	}
-	if !p.rt.(*fakeRoundTripper).closed {
+	if !p.rt.(*fakeClientConn).closed {
 		t.Error("Close did not reach the transport behind the picker")
 	}
 }
 
 // TestClientImplementsTheInterface covers the compile-time promise the package
-// makes: the unexported client is what DialContext returns.
+// makes: the unexported client is what DialContext returns, so it must satisfy
+// the exported connection interface including the embedded grpc one.
 func TestClientImplementsTheInterface(t *testing.T) {
-	var _ RoundTripper = (*client)(nil)
+	var _ ClientConnInterface = (*client)(nil)
+	var _ grpc.ClientConnInterface = (*client)(nil)
+	var _ io.Closer = (*client)(nil)
 }
 
 // TestInvokeReportsAPlainFailureAsUnknown covers the error path: an error that
 // carries no status is reported as Unknown instead of being swallowed.
 func TestInvokeReportsAPlainFailureAsUnknown(t *testing.T) {
-	rt := &fakeRoundTripper{
+	rt := &fakeClientConn{
 		invoke: func(context.Context, string, any, any, ...grpc.CallOption) error {
 			return errors.New("plain failure")
 		},
@@ -334,7 +338,7 @@ func TestInvokeReportsAPlainFailureAsUnknown(t *testing.T) {
 func TestNewStreamDelegatesToThePickedTransport(t *testing.T) {
 	called := false
 	var sawMethod string
-	rt := &fakeRoundTripper{
+	rt := &fakeClientConn{
 		newStream: func(_ context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
 			called = true
 			sawMethod = method

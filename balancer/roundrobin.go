@@ -27,7 +27,7 @@ const (
 
 // rrBuilder is the builder of round robin balancer.
 type rrBuilder struct {
-	dial    func(context.Context) (transport.RoundTripper, error)
+	dial    func(context.Context) (transport.ClientConnInterface, error)
 	resolve func(context.Context) ([]resolver.Address, error)
 }
 
@@ -59,16 +59,17 @@ func (b *rrBuilder) Build(ctx context.Context, endpoint string, opts ...transpor
 
 // RoundRobin is a round robin balancer.
 type RoundRobin struct {
-	cc      []transport.RoundTripper
+	cc      []transport.ClientConnInterface
 	step    atomic.Uint32
-	dial    func(context.Context) (transport.RoundTripper, error)
+	dial    func(context.Context) (transport.ClientConnInterface, error)
 	resolve func(context.Context) ([]resolver.Address, error)
 	cancel  context.CancelFunc // Cancelled on close.
 	sync.RWMutex
 }
 
-// Pick picks a round tripper from the round robin balancer.
-func (rr *RoundRobin) Pick(_ context.Context, _ PickInfo) (transport.RoundTripper, error) {
+// Pick picks the next backend connection in round robin order, or reports
+// Unavailable when every backend has been evicted.
+func (rr *RoundRobin) Pick(_ context.Context, _ PickInfo) (transport.ClientConnInterface, error) {
 	rr.RLock()
 	defer rr.RUnlock()
 	if len(rr.cc) == 0 {
@@ -79,13 +80,13 @@ func (rr *RoundRobin) Pick(_ context.Context, _ PickInfo) (transport.RoundTrippe
 }
 
 // DialContext builds a round robin balancer for endpoint: it resolves the
-// endpoint to the number of backends, dials one round tripper per backend and
+// endpoint to the number of backends, dials one connection per backend and
 // starts the keepalive loop. That loop runs on a context of its own, so Close —
 // not the ctx passed here — ends it; ctx only bounds the resolve and the first
 // health pass.
 func DialContext(ctx context.Context, endpoint string, opts ...transport.Option) (Picker, error) {
 	b := rrBuilder{
-		dial: func(childCtx context.Context) (transport.RoundTripper, error) {
+		dial: func(childCtx context.Context) (transport.ClientConnInterface, error) {
 			return transport.DialContext(childCtx, endpoint, opts...)
 		},
 		resolve: func(childCtx context.Context) ([]resolver.Address, error) {
@@ -147,7 +148,7 @@ func (rr *RoundRobin) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var ncc []transport.RoundTripper
+	var ncc []transport.ClientConnInterface
 	limit := min(len(ips), defaultLimit)
 	// Keep every healthy or health-unaware backend within both the resolved
 	// address count and defaultLimit. Unimplemented does not evict a backend;
@@ -162,29 +163,29 @@ func (rr *RoundRobin) Ping(ctx context.Context) error {
 		}
 		ncc = append(ncc, cc)
 	}
-	// Create new round trippers for any new addresses.
+	// Create new connections for any new addresses.
 	for i := len(ncc); i < len(ips) && i < limit; i++ {
-		rt, err := rr.dial(ctx)
+		cc, err := rr.dial(ctx)
 		if err != nil {
 			continue
 		}
-		ncc = append(ncc, rt)
+		ncc = append(ncc, cc)
 	}
 	rr.Lock()
 	defer rr.Unlock()
-	// Update the round tripper list.
+	// Replace the backend list with the connections that survived.
 	rr.cc = ncc
 	return nil
 }
 
-func (rr *RoundRobin) clone() []transport.RoundTripper {
+func (rr *RoundRobin) clone() []transport.ClientConnInterface {
 	rr.RLock()
 	defer rr.RUnlock()
-	return append([]transport.RoundTripper{}, rr.cc...)
+	return append([]transport.ClientConnInterface{}, rr.cc...)
 }
 
 // Close stops the balancer's keepalive loop by cancelling its context. It does
-// not close or remove backend round trippers: their own receive loops continue
+// not close or remove backend connections: their own receive loops continue
 // until their connections end. Close is safe to call more than once and always
 // returns nil.
 func (rr *RoundRobin) Close() error {

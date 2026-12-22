@@ -47,7 +47,7 @@ func (f *fakeRT) Close() error {
 	return nil
 }
 
-func newRoundRobin(rts ...transport.RoundTripper) *RoundRobin {
+func newRoundRobin(rts ...transport.ClientConnInterface) *RoundRobin {
 	return &RoundRobin{cc: rts}
 }
 
@@ -60,7 +60,7 @@ func resolved(n int) []resolver.Address {
 }
 
 func TestPickRotates(t *testing.T) {
-	rts := []transport.RoundTripper{&fakeRT{}, &fakeRT{}, &fakeRT{}}
+	rts := []transport.ClientConnInterface{&fakeRT{}, &fakeRT{}, &fakeRT{}}
 	rr := newRoundRobin(rts...)
 	for _, want := range []int{1, 2, 0, 1} {
 		rt, err := rr.Pick(context.Background(), PickInfo{})
@@ -85,7 +85,7 @@ func TestPingRetainsHealthyAndHealthUnawareBackends(t *testing.T) {
 	unimplemented := &fakeRT{pingErr: status.Unimplemented.Err()}
 	rr := newRoundRobin(healthy, unimplemented)
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(2), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) {
+	rr.dial = func(context.Context) (transport.ClientConnInterface, error) {
 		t.Fatal("Ping dialed despite two retained backends")
 		return nil, nil
 	}
@@ -105,7 +105,7 @@ func TestPingReplacesFailedBackendWithoutClosingIt(t *testing.T) {
 	replacement := &fakeRT{}
 	rr := newRoundRobin(failed)
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(1), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) { return replacement, nil }
+	rr.dial = func(context.Context) (transport.ClientConnInterface, error) { return replacement, nil }
 	if err := rr.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestPingStopsAtResolvedCount(t *testing.T) {
 	first, second, surplus := &fakeRT{}, &fakeRT{}, &fakeRT{}
 	rr := newRoundRobin(first, second, surplus)
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(2), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) {
+	rr.dial = func(context.Context) (transport.ClientConnInterface, error) {
 		t.Fatal("dialed despite a full pool")
 		return nil, nil
 	}
@@ -134,13 +134,13 @@ func TestPingStopsAtResolvedCount(t *testing.T) {
 }
 
 func TestPingStopsAtDefaultLimit(t *testing.T) {
-	rts := make([]transport.RoundTripper, defaultLimit+1)
+	rts := make([]transport.ClientConnInterface, defaultLimit+1)
 	for i := range rts {
 		rts[i] = &fakeRT{}
 	}
 	rr := newRoundRobin(rts...)
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(defaultLimit + 1), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) {
+	rr.dial = func(context.Context) (transport.ClientConnInterface, error) {
 		t.Fatal("dialed beyond defaultLimit")
 		return nil, nil
 	}
@@ -156,7 +156,7 @@ func TestPingDialsUpToResolvedCount(t *testing.T) {
 	dials := 0
 	rr := newRoundRobin()
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(3), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) {
+	rr.dial = func(context.Context) (transport.ClientConnInterface, error) {
 		dials++
 		return &fakeRT{}, nil
 	}
@@ -171,7 +171,7 @@ func TestPingDialsUpToResolvedCount(t *testing.T) {
 func TestPingToleratesFailedDial(t *testing.T) {
 	rr := newRoundRobin()
 	rr.resolve = func(context.Context) ([]resolver.Address, error) { return resolved(2), nil }
-	rr.dial = func(context.Context) (transport.RoundTripper, error) { return nil, errors.New("boom") }
+	rr.dial = func(context.Context) (transport.ClientConnInterface, error) { return nil, errors.New("boom") }
 	if err := rr.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestBuildPingsBeforeReturning(t *testing.T) {
 	backend := &fakeRT{}
 	b := &rrBuilder{
 		resolve: func(context.Context) ([]resolver.Address, error) { return resolved(1), nil },
-		dial:    func(context.Context) (transport.RoundTripper, error) { return backend, nil },
+		dial:    func(context.Context) (transport.ClientConnInterface, error) { return backend, nil },
 	}
 	p, err := b.Build(context.Background(), "test")
 	if err != nil {
@@ -262,7 +262,7 @@ func TestBuildFailsOnFirstResolve(t *testing.T) {
 	boom := errors.New("no dns")
 	b := &rrBuilder{
 		resolve: func(context.Context) ([]resolver.Address, error) { return nil, boom },
-		dial: func(context.Context) (transport.RoundTripper, error) {
+		dial: func(context.Context) (transport.ClientConnInterface, error) {
 			t.Fatal("Build dialed after the initial resolve failed")
 			return nil, nil
 		},

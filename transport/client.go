@@ -35,8 +35,8 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// client is the RoundTripper implementation: it owns the connection, the RPC
-// table and the receive loop. Header encoding goes through the package-level
+// client is the ClientConnInterface implementation: it owns the connection, the
+// RPC table and the receive loop. Header encoding goes through the package-level
 // encoding helpers, which resolve the proto codec on every call; body lookup uses
 // the process-wide registry.
 //
@@ -47,7 +47,7 @@ import (
 // holds it while a call is being handed its reply.
 type client struct {
 	Options
-	RoundTripper
+	ClientConnInterface
 	SendCloser
 	streams map[uint32]AwakeCloser
 	// unaryID starts at 1 and streamID at 2; each advances by two after every
@@ -59,7 +59,7 @@ type client struct {
 }
 
 // Dial connects to endpoint over TCP with the background context.
-func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
+func Dial(endpoint string, opts ...Option) (ClientConnInterface, error) {
 	return DialContext(context.Background(), endpoint, opts...)
 }
 
@@ -75,7 +75,7 @@ func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
 // The receive loop runs under context.WithoutCancel(ctx): the dialing context
 // stops governing the connection once DialContext returns, and Close is what
 // takes it down.
-func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTripper, error) {
+func DialContext(ctx context.Context, endpoint string, opts ...Option) (ClientConnInterface, error) {
 	d := net.Dialer{
 		Timeout: defaultTimeout,
 	}

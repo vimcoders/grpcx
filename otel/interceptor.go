@@ -45,11 +45,11 @@ func WithUnaryServerLimInterceptor(tracer trace.Tracer, burst int, opts ...trace
 
 // WithUnaryClientInterceptor returns an interceptor that clones incoming grpcx
 // metadata, injects the current W3C TraceContext and forwards the derived context,
-// method, messages and gRPC call options unchanged to invoke.
+// method, messages and gRPC call options unchanged to cc.
 func WithUnaryClientInterceptor() grpcx.UnaryClientInterceptor {
-	return func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+	return func(ctx context.Context, method string, req, reply any, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
 		childCtx := inject(ctx, &propagation.TraceContext{})
-		return invoke.Invoke(childCtx, method, req, reply, opts...)
+		return cc.Invoke(childCtx, method, req, reply, opts...)
 	}
 }
 
@@ -59,12 +59,12 @@ func WithUnaryClientInterceptor() grpcx.UnaryClientInterceptor {
 // ResourceExhausted without invoking the connection.
 func WithUnaryClientLimInterceptor(burst int) grpcx.UnaryClientInterceptor {
 	lim := rate.NewLimiter(rate.Every(time.Second), burst)
-	return func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+	return func(ctx context.Context, method string, req, reply any, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
 		if ok := lim.Allow(); !ok {
 			return status.ResourceExhausted.Err()
 		}
 		childCtx := inject(ctx, &propagation.TraceContext{})
-		return invoke.Invoke(childCtx, method, req, reply, opts...)
+		return cc.Invoke(childCtx, method, req, reply, opts...)
 	}
 }
 

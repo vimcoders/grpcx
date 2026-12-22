@@ -7,9 +7,11 @@ import (
 	"github.com/vimcoders/grpcx/transport"
 )
 
-// Picker is the interface for picking a round tripper from a list of round trippers.
+// Picker is the interface for picking a client connection from the backends a
+// balancer holds. The returned connection is the value DialContext produces, so
+// it serves both unary calls and framed RoundTrip calls.
 type Picker interface {
-	Pick(context.Context, PickInfo) (transport.RoundTripper, error)
+	Pick(context.Context, PickInfo) (transport.ClientConnInterface, error)
 	io.Closer
 }
 

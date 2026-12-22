@@ -26,9 +26,10 @@ type CallOptions = transport.CallOptions
 // to free it.
 type Buffer = mem.Buffer
 
-// RoundTripper is the client-side connection: unary and framed calls, stream
-// creation, and Close.
-type RoundTripper = transport.RoundTripper
+// ClientConnInterface is the client-side connection: unary and framed calls,
+// stream creation, and Close. It embeds grpc.ClientConnInterface, so the value
+// DialContext returns is also the connection a unary interceptor forwards to.
+type ClientConnInterface = transport.ClientConnInterface
 
 // MergeCallOptions merges opts into dest in the order given, so a framed call
 // can build its header from the same CallOption values a unary call takes. The
@@ -80,8 +81,9 @@ func WithMaxStreams(n uint32) Option {
 	}
 }
 
-// client is the RoundTripper implementation: it holds the unary interceptor,
-// transport options and balancer picker. WithCodec appends a transport option;
+// client is the ClientConnInterface implementation: it holds the unary
+// interceptor, transport options and balancer picker. WithCodec appends a
+// transport option;
 // applying it mutates the process-wide codec registry rather than client state.
 // The picker's Close stops the keepalive loop, so the client has no cancel
 // function of its own.
@@ -94,10 +96,10 @@ type client struct {
 // DialContext builds a client for endpoint: it installs the default unary
 // interceptor, applies the options, dials through the balancer under the
 // caller's ctx and keeps the resulting picker.
-func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTripper, error) {
+func DialContext(ctx context.Context, endpoint string, opts ...Option) (ClientConnInterface, error) {
 	c := client{
-		unaryInt: func(ctx context.Context, method string, req, reply any, invoke grpc.ClientConnInterface, opts ...grpc.CallOption) error {
-			return invoke.Invoke(ctx, method, req, reply, opts...)
+		unaryInt: func(ctx context.Context, method string, req, reply any, cc grpc.ClientConnInterface, opts ...grpc.CallOption) error {
+			return cc.Invoke(ctx, method, req, reply, opts...)
 		},
 	}
 	for _, o := range opts {
@@ -112,7 +114,7 @@ func DialContext(ctx context.Context, endpoint string, opts ...Option) (RoundTri
 }
 
 // Dial connects to endpoint using the background context.
-func Dial(endpoint string, opts ...Option) (RoundTripper, error) {
+func Dial(endpoint string, opts ...Option) (ClientConnInterface, error) {
 	return DialContext(context.Background(), endpoint, opts...)
 }
 

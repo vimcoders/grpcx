@@ -104,7 +104,7 @@ func GetMetadata(ctx context.Context) (MD, bool) {
 	return metadata, ok
 }
 
-// WithMetadata derives a context carrying md without copying the map. A nil MD
+// WithMetadata derives a context carrying md without copying it. A nil MD
 // is still reported as present by GetMetadata.
 func WithMetadata(ctx context.Context, md MD) context.Context {
 	return context.WithValue(ctx, metadataKey{}, md)
@@ -117,15 +117,12 @@ func WithMetadata(ctx context.Context, md MD) context.Context {
 //
 // If ctx already carries metadata, AppendToContext clones that slice before
 // appending, so the parent context and its siblings keep their original pairs.
-// A present but nil MD is therefore treated as empty. Without metadata, kv is
-// stored directly by Pairs. An odd input count panics.
+// A present but nil MD is therefore treated as empty. Both branches validate kv
+// through Pairs, so an odd input count panics with ParsePairs's error.
 func AppendToContext(ctx context.Context, kv ...string) context.Context {
-	if len(kv)%2 == 1 {
-		panic(fmt.Sprintf("metadata: AppendToContext got an odd number of input pairs for metadata: %d", len(kv)))
-	}
 	md, ok := GetMetadata(ctx)
 	if !ok {
 		return WithMetadata(ctx, Pairs(kv...))
 	}
-	return WithMetadata(ctx, append(md.Clone(), kv...))
+	return WithMetadata(ctx, append(md.Clone(), Pairs(kv...)...))
 }

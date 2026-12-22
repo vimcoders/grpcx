@@ -175,12 +175,33 @@ func TestAppendToContextTreatsNilMetadataAsEmpty(t *testing.T) {
 	}
 }
 
+// oddPairs builds a one-element slice so the odd argument count is not a
+// compile-time literal that linters flag.
+func oddPairs() []string { return []string{"k"} }
+
 func TestAppendToContextPanicsOnOddCount(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Error("AppendToContext accepted an odd input count")
-		}
-	}()
-	odd := strings.Fields("k")
-	_ = AppendToContext(context.Background(), odd...)
+	parent := WithMetadata(context.Background(), MD{"existing", "keep"})
+	cases := map[string]context.Context{
+		"without metadata": context.Background(),
+		"with metadata":    parent,
+	}
+	for name, ctx := range cases {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				recovered := recover()
+				err, ok := recovered.(error)
+				if !ok {
+					t.Errorf("recover() = %v, want the error Pairs panics with", recovered)
+					return
+				}
+				if !strings.Contains(err.Error(), "odd number of key/value inputs") {
+					t.Errorf("panic = %v, want ParsePairs's odd-input error", err)
+				}
+			}()
+			_ = AppendToContext(ctx, oddPairs()...)
+		})
+	}
+	if md, ok := GetMetadata(parent); !ok || !slices.Equal(md, MD{"existing", "keep"}) {
+		t.Errorf("parent metadata = %v/%v, want unchanged", md, ok)
+	}
 }

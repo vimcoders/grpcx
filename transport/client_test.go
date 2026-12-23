@@ -3,6 +3,8 @@ package transport
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -287,5 +289,190 @@ func TestClientCloseCancelsEveryRPC(t *testing.T) {
 	}
 	if _, err := c.createStream(context.Background(), "/api.EchoService/Stream"); status.Code(err) != codes.Unavailable {
 		t.Errorf("createStream after Close = %v", err)
+	}
+}
+
+func TestDialContextReportsDialFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	endpoint := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+	if cc, err := DialContext(context.Background(), endpoint, WithMaxStreams(2)); err == nil {
+		_ = cc.Close()
+		t.Error("DialContext on a closed port returned no error")
+	}
+}
+
+func TestDialContextAppliesTransportOptions(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := listener.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+	cc, err := DialContext(context.Background(), listener.Addr().String(), WithMaxStreams(7), WithTimeout(2*time.Second))
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+	c, ok := cc.(*client)
+	if !ok {
+		t.Fatalf("DialContext returned %T, want *client", cc)
+	}
+	if c.maxStreams != 7 || c.timeout != 2*time.Second {
+		t.Errorf("maxStreams/timeout = %d/%v, want 7/2s", c.maxStreams, c.timeout)
+	}
+	if c.unaryID != 1 || c.streamID != 2 {
+		t.Errorf("initial ids = %d/%d, want 1/2", c.unaryID, c.streamID)
+	}
+	select {
+	case conn := <-accepted:
+		_ = conn.Close()
+	case <-time.After(time.Second):
+		t.Error("server side never accepted the connection")
+	}
+}
+
+func TestClientInterceptorReportsFrameErrors(t *testing.T) {
+	t.Run("malformed header", func(t *testing.T) {
+		c, _ := newTestClient()
+		defer func() { _ = c.Close() }()
+		header := newTestBuffer([]byte("not a protobuf header"))
+		if err := c.interceptor(context.Background(), &sliceRecver{buffers: []mem.Buffer{header}}); err == nil {
+			t.Error("interceptor accepted a malformed header")
+		}
+		if header.freed.Load() != 1 {
+			t.Errorf("header freed %d times, want 1", header.freed.Load())
+		}
+	})
+	t.Run("payload read failure", func(t *testing.T) {
+		c, _ := newTestClient()
+		defer func() { _ = c.Close() }()
+		header := testMessageBuffer(t, &api.CallOptions{EncodingName: encoding.Name})
+		recv := &sliceRecver{buffers: []mem.Buffer{header}, err: io.ErrUnexpectedEOF}
+		if err := c.interceptor(context.Background(), recv); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("interceptor error = %v, want UnexpectedEOF", err)
+		}
+		if header.freed.Load() != 1 {
+			t.Errorf("header freed %d times, want 1", header.freed.Load())
+		}
+	})
+}
+
+func TestClientRejectsDuplicatedIDs(t *testing.T) {
+	t.Run("unary", func(t *testing.T) {
+		c, _ := newTestClient()
+		defer func() { _ = c.Close() }()
+		c.maxStreams = 10
+		if _, err := c.createUnary(context.Background()); err != nil {
+			t.Fatalf("createUnary: %v", err)
+		}
+		c.unaryID = 1
+		if _, err := c.createUnary(context.Background()); status.Code(err) != codes.ResourceExhausted {
+			t.Errorf("createUnary on an occupied id = %v, want ResourceExhausted", err)
+		}
+	})
+	t.Run("stream", func(t *testing.T) {
+		c, _ := newTestClient()
+		defer func() { _ = c.Close() }()
+		c.maxStreams = 10
+		if _, err := c.createStream(context.Background(), "/api.EchoService/Stream"); err != nil {
+			t.Fatalf("createStream: %v", err)
+		}
+		c.streamID = 2
+		if _, err := c.createStream(context.Background(), "/api.EchoService/Stream"); status.Code(err) != codes.ResourceExhausted {
+			t.Errorf("createStream on an occupied id = %v, want ResourceExhausted", err)
+		}
+	})
+}
+
+func TestClientUnaryRejectsAllocationAtCapacity(t *testing.T) {
+	c, _ := newTestClient()
+	defer func() { _ = c.Close() }()
+	c.maxStreams = 1
+	if _, err := c.createUnary(context.Background()); err != nil {
+		t.Fatalf("createUnary: %v", err)
+	}
+	if _, err := c.createUnary(context.Background()); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("second createUnary = %v, want ResourceExhausted", err)
+	}
+}
+
+func TestClientInvokeReportsReplyDecodeFailure(t *testing.T) {
+	c, sender := newTestClient()
+	defer func() { _ = c.Close() }()
+	sender.onSend = func([][]byte) error {
+		s, ok := c.getStream(1).(*clientStream)
+		if !ok {
+			t.Error("request stream is not registered")
+			return io.ErrClosedPipe
+		}
+		s.c <- &reply{
+			Buffer:     newTestBuffer([]byte("not a protobuf reply")),
+			CallOption: WithCallOptions(&api.CallOptions{Code: uint32(codes.OK)}),
+		}
+		return nil
+	}
+	var out api.EchoResponse
+	if err := c.Invoke(context.Background(), api.EchoService_Echo_FullMethodName, &api.EchoRequest{}, &out); err == nil {
+		t.Error("Invoke accepted an undecodable reply")
+	}
+}
+
+func TestClientRoundTripReportsHeaderMarshalFailure(t *testing.T) {
+	previous := encoding.GetCodec(encoding.Name)
+	t.Cleanup(func() { encoding.RegisterCodecV2(previous) })
+	c, sender := newTestClient()
+	defer func() { _ = c.Close() }()
+	boom := errors.New("marshal")
+	encoding.RegisterCodecV1(failingEncoding{err: boom})
+	if _, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, nil); !errors.Is(err, boom) {
+		t.Errorf("RoundTrip error = %v, want the header marshal failure", err)
+	}
+	if len(sender.sentCalls()) != 0 {
+		t.Error("RoundTrip wrote frames for a header it could not encode")
+	}
+	if len(c.streams) != 0 {
+		t.Error("RoundTrip left its stream registered")
+	}
+}
+
+func TestClientCreateStreamCarriesContextMetadata(t *testing.T) {
+	c, _ := newTestClient()
+	defer func() { _ = c.Close() }()
+	ctx := metadata.AppendToContext(context.Background(), "trace-id", "abc")
+	s, err := c.createStream(ctx, "/api.EchoService/Stream")
+	if err != nil {
+		t.Fatalf("createStream: %v", err)
+	}
+	got := mergedCallOptions(s.CallOption).Metadatas
+	if len(got) != 2 || got[0] != "trace-id" || got[1] != "abc" {
+		t.Errorf("metadatas = %v, want trace-id/abc", got)
+	}
+}
+
+func TestClientRoundTripReportsReceiveFailure(t *testing.T) {
+	c, sender := newTestClient()
+	defer func() { _ = c.Close() }()
+	sender.onSend = func([][]byte) error {
+		s, ok := c.getStream(1).(*clientStream)
+		if !ok {
+			t.Error("request stream is not registered")
+			return io.ErrClosedPipe
+		}
+		close(s.c)
+		return nil
+	}
+	if _, err := c.RoundTrip(context.Background(), api.EchoService_Echo_FullMethodName, nil); status.Code(err) != codes.Canceled {
+		t.Errorf("RoundTrip error = %v, want Canceled", err)
 	}
 }

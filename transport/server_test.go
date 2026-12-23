@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -297,5 +298,79 @@ func TestServerInterceptorPropagatesSenderFailure(t *testing.T) {
 	}, &api.EchoRequest{})
 	if err := dispatchTestRequest(t, newTestInterceptor(recorder), recv); !errors.Is(err, boom) {
 		t.Errorf("interceptor error = %v, want write failure", err)
+	}
+}
+
+func TestServerOptionsApplyTheirValues(t *testing.T) {
+	called := false
+	so := DefaultServerOptions(
+		UnaryServerInterceptor(func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			called = true
+			return handler(ctx, request)
+		}),
+		WithServerReadTimeout(2*time.Second),
+		WithServerWriteTimeout(3*time.Second),
+		WithServerTimeout(4*time.Second),
+		WithServerCodec(staticEncoding{name: "server-custom", data: []byte("registered")}),
+	)
+	if so.readTimeout != 2*time.Second || so.writeTimeout != 3*time.Second || so.timeout != 4*time.Second {
+		t.Errorf("timeouts = %v/%v/%v", so.readTimeout, so.writeTimeout, so.timeout)
+	}
+	if got := encoding.GetCodec("server-custom"); got == nil {
+		t.Error("WithServerCodec did not register the codec")
+	}
+	if _, err := so.unaryInt(context.Background(), nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+		return "reply", nil
+	}); err != nil || !called {
+		t.Errorf("installed unary interceptor = %v/%v", err, called)
+	}
+}
+
+func TestDefaultServerStreamInterceptorPassesThrough(t *testing.T) {
+	so := DefaultServerOptions()
+	called := false
+	if err := so.streamInt(nil, nil, &grpc.StreamServerInfo{}, func(any, grpc.ServerStream) error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Errorf("default stream interceptor = %v/%v", err, called)
+	}
+}
+
+func TestServerInterceptorReportsBodyReceiveFailure(t *testing.T) {
+	recorder := &recordingSender{}
+	header := testMessageBuffer(t, &api.CallOptions{
+		FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
+	})
+	recv := &sliceRecver{buffers: []mem.Buffer{header}, err: io.ErrUnexpectedEOF}
+	if err := dispatchTestRequest(t, newTestInterceptor(recorder), recv); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("interceptor error = %v, want the body receive failure", err)
+	}
+	if header.freed.Load() != 1 {
+		t.Errorf("header freed %d times, want 1", header.freed.Load())
+	}
+	if len(recorder.sentCalls()) != 0 {
+		t.Error("interceptor answered a request it could not read")
+	}
+}
+
+func TestServerInterceptorReportsUndecodableBody(t *testing.T) {
+	recorder := &recordingSender{}
+	recv := &sliceRecver{buffers: []mem.Buffer{
+		testMessageBuffer(t, &api.CallOptions{
+			FullMethodName: api.EchoService_Echo_FullMethodName, EncodingName: encoding.Name,
+		}),
+		newTestBuffer([]byte("not a protobuf body")),
+	}}
+	if err := dispatchTestRequest(t, newTestInterceptor(recorder), recv); err != nil {
+		t.Fatalf("interceptor = %v, want a status reply", err)
+	}
+	header, body := responseFrames(t, recorder)
+	if header.Code == uint32(codes.OK) {
+		t.Errorf("reply code = OK, want a decode failure status")
+	}
+	// A failed call still answers with an Empty body, never the request echo.
+	if len(body) != 0 {
+		t.Errorf("reply body has %d bytes, want an empty message", len(body))
 	}
 }

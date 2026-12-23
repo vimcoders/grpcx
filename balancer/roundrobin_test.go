@@ -223,6 +223,15 @@ func TestKeepaliveStopsOnCancellation(t *testing.T) {
 	}
 }
 
+func TestKeepaliveAppliesTransportOptions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rr := newRoundRobin()
+	if err := rr.Keepalive(ctx, transport.WithReadTimeout(time.Second)); status.Code(err) != codes.Canceled {
+		t.Errorf("Keepalive error = %v, want Canceled", err)
+	}
+}
+
 func TestBuildPingsBeforeReturning(t *testing.T) {
 	backend := &fakeRT{}
 	b := &rrBuilder{

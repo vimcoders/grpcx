@@ -170,6 +170,24 @@ func TestClientStreamCloseSendCancelsAndDeregistersOnce(t *testing.T) {
 	}
 }
 
+func TestClientStreamRecvMsgStopsOnEndedStream(t *testing.T) {
+	t.Run("canceled", func(t *testing.T) {
+		s, _, cancel := newTestClientStream(context.Background())
+		cancel()
+		if err := s.RecvMsg(&api.EchoResponse{}); !errors.Is(err, context.Canceled) {
+			t.Errorf("RecvMsg error = %v, want context.Canceled", err)
+		}
+	})
+	t.Run("closed receive channel", func(t *testing.T) {
+		s, _, cancel := newTestClientStream(context.Background())
+		defer cancel()
+		close(s.c)
+		if err := s.RecvMsg(&api.EchoResponse{}); status.Code(err) != codes.Canceled {
+			t.Errorf("RecvMsg error = %v, want Canceled", err)
+		}
+	})
+}
+
 func TestClientStreamRecvMapsTerminalStates(t *testing.T) {
 	t.Run("closed channel", func(t *testing.T) {
 		s, _, cancel := newTestClientStream(context.Background())

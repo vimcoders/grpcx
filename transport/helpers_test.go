@@ -10,7 +10,17 @@ import (
 	"github.com/vimcoders/grpcx/encoding"
 	"github.com/vimcoders/grpcx/generated/api"
 	"github.com/vimcoders/grpcx/mem"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+)
+
+// The client promotes nothing from an embedded interface now, so these
+// assertions are what keeps its method set honest: dropping a method would fail
+// here instead of panicking on a nil embedded value at call time.
+var (
+	_ ClientConnInterface = (*client)(nil)
+	_ grpc.ClientStream   = (*clientStream)(nil)
+	_ AwakeCloser         = (*clientStream)(nil)
 )
 
 // testBuffer is an unpooled mem.Buffer that records ownership handoffs.
@@ -162,6 +172,14 @@ func (c staticEncoding) Unmarshal(data []byte, value any) error {
 	*(value.(*[]byte)) = append([]byte(nil), data...)
 	return nil
 }
+
+// failingEncoding is a V1 codec that never marshals, so a test can drive the
+// header encode failure path through the registry.
+type failingEncoding struct{ err error }
+
+func (c failingEncoding) Name() string                { return encoding.Name }
+func (c failingEncoding) Marshal(any) ([]byte, error) { return nil, c.err }
+func (c failingEncoding) Unmarshal([]byte, any) error { return c.err }
 
 func newTestClientStream(ctx context.Context) (*clientStream, *recordingSender, context.CancelFunc) {
 	child, cancel := context.WithCancel(ctx)

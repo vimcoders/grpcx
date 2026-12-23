@@ -377,6 +377,21 @@ func TestDialContextReportsAResolveFailure(t *testing.T) {
 	}
 }
 
+// TestDialContextAppliesOptionsBeforeDialing covers the option loop that runs
+// before the balancer is built: the option is applied even when the endpoint has
+// nothing listening, because dialing is left to the picker.
+func TestDialContextAppliesOptionsBeforeDialing(t *testing.T) {
+	applied := false
+	cc, err := DialContext(context.Background(), freeAddr(t), func(c *client) { applied = true })
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+	if !applied {
+		t.Error("DialContext skipped its options")
+	}
+}
+
 // TestDialServesEcho covers the background-context wrapper against a real
 // listener.
 func TestDialServesEcho(t *testing.T) {

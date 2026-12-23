@@ -3,6 +3,8 @@ package transport
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -28,6 +30,25 @@ type testAddr string
 
 func (a testAddr) Network() string { return "memory" }
 func (a testAddr) String() string  { return string(a) }
+
+// faultConn is a memoryConn whose deadline setters and writes can be made to
+// fail, so the channel's error paths are reachable without a real socket.
+type faultConn struct {
+	memoryConn
+	readDeadlineErr  error
+	writeDeadlineErr error
+	writeErr         error
+}
+
+func (c *faultConn) SetReadDeadline(time.Time) error  { return c.readDeadlineErr }
+func (c *faultConn) SetWriteDeadline(time.Time) error { return c.writeDeadlineErr }
+
+func (c *faultConn) Write(p []byte) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	return c.memoryConn.Write(p)
+}
 
 func TestChannelRoundTripsFrames(t *testing.T) {
 	conn := &memoryConn{}
@@ -72,4 +93,49 @@ func TestChannelRejectsOversizedFrames(t *testing.T) {
 			t.Errorf("Recv code = %v, want OutOfRange", status.Code(err))
 		}
 	})
+}
+
+func TestChannelReportsDeadlineAndWriteFailures(t *testing.T) {
+	boom := errors.New("boom")
+	t.Run("read deadline", func(t *testing.T) {
+		if _, err := newChannel(&faultConn{readDeadlineErr: boom}).Recv(); !errors.Is(err, boom) {
+			t.Errorf("Recv error = %v, want the deadline failure", err)
+		}
+	})
+	t.Run("write deadline", func(t *testing.T) {
+		err := newChannel(&faultConn{writeDeadlineErr: boom}).Send([]byte("frame"))
+		if !errors.Is(err, boom) || !errors.Is(err, status.Unavailable.Err()) {
+			t.Errorf("Send error = %v, want the deadline failure joined with Unavailable", err)
+		}
+	})
+	t.Run("write", func(t *testing.T) {
+		err := newChannel(&faultConn{writeErr: boom}).Send([]byte("frame"))
+		if !errors.Is(err, boom) || !errors.Is(err, status.Unavailable.Err()) {
+			t.Errorf("Send error = %v, want the write failure joined with Unavailable", err)
+		}
+	})
+}
+
+func TestChannelReportsTruncatedPayload(t *testing.T) {
+	conn := &memoryConn{}
+	var header [messageHeaderLength]byte
+	binary.BigEndian.PutUint32(header[:], 10)
+	_, _ = conn.Write(header[:])
+	_, _ = conn.Write([]byte("abc"))
+	buffer, err := newChannel(conn).Recv()
+	if buffer != nil {
+		buffer.Free()
+		t.Error("Recv returned a truncated payload")
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Recv error = %v, want UnexpectedEOF", err)
+	}
+}
+
+func TestEmptyBufferFreeKeepsItsBytes(t *testing.T) {
+	var e emptyBuffer = []byte("frame")
+	e.Free()
+	if string(e.ReadOnlyData()) != "frame" {
+		t.Errorf("ReadOnlyData = %q, want frame", e.ReadOnlyData())
+	}
 }

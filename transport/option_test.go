@@ -168,3 +168,18 @@ func TestSenderPropagatesWriteFailure(t *testing.T) {
 		t.Errorf("send error = %v, want write failure", err)
 	}
 }
+
+func TestSenderReportsHeaderMarshalFailure(t *testing.T) {
+	previous := encoding.GetCodec(encoding.Name)
+	t.Cleanup(func() { encoding.RegisterCodecV2(previous) })
+	boom := errors.New("marshal")
+	encoding.RegisterCodecV1(failingEncoding{err: boom})
+	recorder := &recordingSender{}
+	s := sender{Options: DefaultOptions(), Sender: recorder}
+	if err := s.send(&api.EchoRequest{}, &CallOptions{EncodingName: encoding.Name}); !errors.Is(err, boom) {
+		t.Errorf("send error = %v, want the header marshal failure", err)
+	}
+	if len(recorder.sentCalls()) != 0 {
+		t.Error("send wrote frames for a header it could not encode")
+	}
+}

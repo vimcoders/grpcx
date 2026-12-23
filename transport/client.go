@@ -37,7 +37,9 @@ import (
 )
 
 // client is the ClientConnInterface implementation: it owns the connection, the
-// RPC table and the receive loop. Header encoding goes through the package-level
+// RPC table and the receive loop. It satisfies the interface with its own method
+// set rather than by promoting an embedded one, so a missing method is a compile
+// error instead of a nil call. Header encoding goes through the package-level
 // encoding helpers, which resolve the proto codec on every call; body lookup uses
 // the process-wide registry.
 //
@@ -48,7 +50,6 @@ import (
 // holds it while a call is being handed its reply.
 type client struct {
 	Options
-	ClientConnInterface
 	SendCloser
 	streams map[uint32]AwakeCloser
 	// unaryID starts at 1 and streamID at 2; each advances by two after every

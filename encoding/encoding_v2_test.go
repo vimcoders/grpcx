@@ -327,6 +327,24 @@ func TestStdCodecV1PropagatesErrorsWithoutBuffer(t *testing.T) {
 	}
 }
 
+func TestStdCodecV1AdapterNameFollowsInnerCodec(t *testing.T) {
+	adapter := stdCodecV1{Codec: testCodecV1{name: "Inner-Name"}}
+	if got := adapter.Name(); got != "Inner-Name" {
+		t.Errorf("Name = %q, want the inner codec name", got)
+	}
+}
+
+func TestStdCodecV2ReleasesBufferWhenMarshalFails(t *testing.T) {
+	invalid := &api.CallOptions{Desc: string([]byte{0xff, 0xfe})}
+	b, err := defaultCodecV2.Marshal(invalid)
+	if err == nil {
+		t.Fatal("Marshal accepted a message with invalid UTF-8")
+	}
+	if b != nil {
+		t.Error("failed Marshal returned a buffer")
+	}
+}
+
 func TestRegistrationRejectsNilByPanicking(t *testing.T) {
 	t.Run("v1", func(t *testing.T) {
 		defer func() {

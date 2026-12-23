@@ -8,7 +8,7 @@ k8s微服务通信方案，传输层transport部分源码来自k8s容器运行�
 - 连接池
 - 负载均衡默认交给 K8s（DNS 只用于连接池定容）
 - 健康检查
-- 元数据传递 mdtadata.MD
+- 元数据传递 `metadata.MD`
 - 低延迟 1KB echo 在 Intel i5-14600KF (Linux) 单连接 32–256 并行 worker 下平均延迟 8.74–8.88 微秒
 - 高性能 grpcx leads 1.50x–2.50x.
 
@@ -32,6 +32,17 @@ grpcx 不做请求级调度，负载均衡默认由 K8s 完成：
 - **发送侧**：channel.Send(h, payload) 逐段写 4B 头 + 内容，每段独立成帧；StreamID 随 protobuf CallOptions 一起传递，不占帧头。
 - **接收侧**：第一次 Recv 得 header 段 Unmarshal 出 api.CallOptions（含 StreamID），据此定位到对应 stream；第二次 Recv 得 payload 段，交给该 stream 的解析器解出请求。
 - **CallOptions**：很小（几十字节），payload 可以到 4MB（messageLengthMax），两者编解码互不影响。
+
+## 可观测性
+
+`otel` 包把 grpcx 的 metadata 当作 W3C TraceContext 的载体，两侧接入方式不同：
+
+- **服务端建 span**：`grpcx.NewServer(grpcx.UnaryServerInterceptor(otel.WithUnaryServerInterceptor(tracer, trace.WithSpanKind(trace.SpanKindServer))))`，span 名是 `info.FullMethod`，在 handler 返回或 panic 后结束。
+- **服务端限流**：`otel.WithUnaryServerLimInterceptor(tracer, burst)` 在同一位置加一层 `golang.org/x/time/rate` 限流，超限返回 `ResourceExhausted` 且不进入 handler。
+- **客户端只注入**：`grpcx.WithUnaryClientInterceptor(otel.WithUnaryClientInterceptor())` 把当前 TraceContext 写进 metadata 后转发，不创建客户端 span；`otel.WithUnaryClientLimInterceptor(burst)` 额外加一层客户端限流。
+- **帧级转发**：`otel.WithCallOptions(ctx, propagation.TraceContext{})` 把注入结果做成一枚 `grpcx.CallOption`，直接传给 `RoundTrip`。
+
+`ctx` 上没有 metadata 时提取步骤原样返回 ctx，所以未接入追踪的调用不产生额外开销。
 
 ## Performance
 
@@ -99,13 +110,13 @@ grpcx 采用「上层语义全兼容 + 底层传输层替换」的架构设计�
 | **业务契约层** | Proto3 标准 IDL + protoc 代码生成<br>生成 `ServiceDesc`、客户端桩与服务端骨架 | 100% 复用 gRPC 生成的 `ServiceDesc` 与业务代码<br>无需重新定义 proto、无需重新生成代码 | 业务层零差异，最大化复用现有 gRPC 生态 |
 | **客户端接口层** | `grpc.ClientConnInterface` 标准接口<br>`grpc.Dial()` 丰富配置项 | 完整实现 `grpc.ClientConnInterface` 接口<br>`grpcx.Dial()` 精简核心配置 | 接口完全兼容，业务代码无需修改即可替换 |
 | **服务端接口层** | `grpc.Server` + `RegisterService()` 注册服务 | `grpcx.Server` + `RegisterService()` 直接接收 `grpc.ServiceDesc` | 编程模型完全对齐，学习成本极低 |
-| **核心RPC调度层** | 基于 HTTP/2 Stream 映射 RPC 调用<br>支持一元 / 客户端流 / 服务端流 / 双向流 | 自研 4 字节长度帧 + protobuf 调用头实现 RPC 调度<br>当前支持一元 RPC，一元语义与 gRPC 完全对齐（流式待实现） | 一元调用语义一致，仅底层流载体不同 |
+| **核心RPC调度层** | 基于 HTTP/2 Stream 映射 RPC 调用<br>支持一元 / 客户端流 / 服务端流 / 双向流 | 自研 4 字节长度帧 + protobuf 调用头实现 RPC 调度<br>支持一元调用与客户端流；服务端流、双向流返回 `Unimplemented` | 一元调用语义一致，仅底层流载体不同 |
 | **扩展拦截器层** | 标准一元 / 流式拦截器接口<br>丰富的第三方拦截器生态 | 独立实现拦截器体系<br>服务端一元拦截器，客户端一元拦截器（流式拦截器仅为接口占位）<br>连接级 `transport.Handler` 由 `grpcx.Server` 内嵌，对外暴露单连接的 `Handle` | 设计思想一致，无法直接复用 gRPC 第三方拦截器 |
 | **服务治理层** | 可插拔 Resolver / Balancer<br>支持 etcd / Consul 等多种服务发现<br>丰富的负载均衡策略 | 内置 DNS 服务发现 + 连接池与健康检查<br>DNS 结果只用于连接池定容，Pod 间分摊交给 K8s | gRPC 面向通用场景能力更全；grpcx 保留 K8s 内网核心能力 |
 | **元数据上下文层** | `grpc/metadata` 基于 HTTP/2 Header 传递 | `grpcx/metadata` 基于协议帧内嵌传递 | 业务使用方式完全一致，仅底层承载载体不同 |
 | **序列化层** | 默认 Protobuf 序列化，支持自定义 Codec | `grpcx/encoding` 模块，默认 Protobuf 序列化 | 序列化协议完全一致，复用 protoc 生成代码 |
 | **传输协议层** | HTTP/2 + gRPC 帧协议<br>标准公开协议，包含完整流控、拥塞控制能力 | 4 字节长度帧 + protobuf 调用头（transport 源自 containerd ttrpc）<br>仅保留核心帧封装与 StreamID 复用 | **最核心差异层**，也是 1.50–2.50 倍性能优势的来源 |
-| **可观测性层** | OpenTelemetry 插件式扩展<br>链路追踪、指标、日志生态完善 | 未内置链路追踪<br>跟踪信息由业务通过 `metadata.MD` 自行透传（`bench/grpcx` 中演示了 span 与 propagator 的用法） | gRPC 生态开箱可用；grpcx 需业务侧自行接入 |
+| **可观测性层** | OpenTelemetry 插件式扩展<br>链路追踪、指标、日志生态完善 | 内置 `otel` 包：服务端 span + W3C TraceContext 经 `metadata.MD` 传播 + 可选限流<br>客户端拦截器只注入上下文，不创建 span | 追踪可开箱接入；指标与日志仍需业务侧自行埋点 |
 | **网络IO层** | 基于 Go 标准库 `net/http2`<br>底层 TCP 传输 | 基于 Go 原生 `net.Conn`<br>底层 TCP 传输 | 均基于 TCP 传输，grpcx 绕过 HTTP/2 栈直接操作裸连接 |
 
 > 设计本质：grpcx 不是 gRPC 的分支或魔改版本，而是一套完整独立的 RPC 实现。它保留了 gRPC 成熟的核心语义与编程模型，只替换了为通用性而设计的重型传输层，从而在 K8s 内网场景下获得极致的性能表现。

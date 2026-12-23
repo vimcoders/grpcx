@@ -328,11 +328,16 @@ func TestDialContextAppliesTransportOptions(t *testing.T) {
 	if !ok {
 		t.Fatalf("DialContext returned %T, want *client", cc)
 	}
-	if c.maxStreams != 7 || c.timeout != 2*time.Second {
-		t.Errorf("maxStreams/timeout = %d/%v, want 7/2s", c.maxStreams, c.timeout)
+	// The receive loop starts before DialContext returns and closes the client
+	// when the connection breaks, so read what it can touch under the same lock.
+	c.RLock()
+	maxStreams, timeout, unaryID, streamID := c.maxStreams, c.timeout, c.unaryID, c.streamID
+	c.RUnlock()
+	if maxStreams != 7 || timeout != 2*time.Second {
+		t.Errorf("maxStreams/timeout = %d/%v, want 7/2s", maxStreams, timeout)
 	}
-	if c.unaryID != 1 || c.streamID != 2 {
-		t.Errorf("initial ids = %d/%d, want 1/2", c.unaryID, c.streamID)
+	if unaryID != 1 || streamID != 2 {
+		t.Errorf("initial ids = %d/%d, want 1/2", unaryID, streamID)
 	}
 	select {
 	case conn := <-accepted:

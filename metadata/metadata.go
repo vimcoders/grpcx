@@ -131,17 +131,16 @@ func AppendToContext(ctx context.Context, kv ...string) context.Context {
 	return WithMetadata(ctx, in)
 }
 
-// Join concatenates the pairs of every md in argument order into a new MD,
-// keeping duplicates and never normalizing case. A repeated key therefore
-// appears once per occurrence, in the order given, and Get still reports the
-// first value.
+// Join concatenates the pairs of every argument into a new MD, in the order
+// given, keeping duplicates and never normalizing case. A repeated key therefore
+// appears once per occurrence, and Get still reports the first value.
 //
 // The result shares no storage with any argument, so appending to it or
 // mutating an element leaves the inputs untouched. Join with no arguments
 // returns an empty, non-nil MD.
-func Join(mds ...MD) MD {
+func Join(in ...MD) MD {
 	out := MD{}
-	for _, md := range mds {
+	for _, md := range in {
 		out = append(out, md...)
 	}
 	return out

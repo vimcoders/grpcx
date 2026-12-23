@@ -218,6 +218,26 @@ func TestMetadatasCarrierReadWrite(t *testing.T) {
 	}
 }
 
+func TestMetadatasSetCopiesInsteadOfAppending(t *testing.T) {
+	shared := make(metadata.MD, 2, 6)
+	copy(shared, metadata.MD{"A-Key", "first"})
+	carrier := metadatas{MD: shared}
+	carrier.Set("B-Key", "second")
+
+	if len(shared) != 2 {
+		t.Fatalf("shared length = %d, want 2", len(shared))
+	}
+	if spare := shared[:cap(shared)][2:]; spare[0] != "" || spare[1] != "" {
+		t.Errorf("Set wrote into the caller's spare capacity: %v", spare)
+	}
+	if got := carrier.Get("B-Key"); got != "second" {
+		t.Errorf("carrier Get(B-Key) = %q, want second", got)
+	}
+	if got := carrier.Get("A-Key"); got != "first" {
+		t.Errorf("carrier Get(A-Key) = %q, want the pair it copied in", got)
+	}
+}
+
 func TestUnaryClientLimiterRejectsBeforeInvoke(t *testing.T) {
 	interceptor := WithUnaryClientLimInterceptor(1)
 	calls := 0

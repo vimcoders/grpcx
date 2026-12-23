@@ -20,6 +20,11 @@ type metadatas struct {
 // Set appends one key/value pair to the carrier. Earlier pairs are kept, so a
 // repeated key is stored again rather than overwritten; Get reports the first
 // value written for that key.
+//
+// The pair goes in through metadata.Pairs and metadata.Join, so the carrier
+// always takes fresh storage: an MD slice shared with the caller is never
+// written into, even when it still has spare capacity.
 func (md *metadatas) Set(k, v string) {
-	md.MD = append(md.MD, k, v)
+	in := metadata.Pairs(k, v)
+	md.MD = metadata.Join(md.MD, in)
 }

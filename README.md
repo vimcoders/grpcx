@@ -9,8 +9,8 @@ k8s微服务通信方案，传输层transport部分源码来自k8s容器运行�
 - 负载均衡默认交给 K8s（DNS 只用于连接池定容）
 - 健康检查
 - 元数据传递 `metadata.MD`
-- 低延迟 1KB echo 在 Intel i5-14600KF (Linux) 单连接 32–256 并行 worker 下平均延迟 8.74–8.88 微秒
-- 高性能 grpcx leads 1.50x–2.50x.
+- 低延迟 1MB echo 在 Intel i5-14600KF (Linux) 单连接 1–256 并行 worker 下平均延迟 0.70–1.00 毫秒（gRPC 1.56–1.72 毫秒）
+- 高性能 1MB 领先 1.56x–2.44x；1KB/5KB 在 16 workers 以内领先 1.20x–1.74x，32 workers 以上互有胜负（1KB 0.83x–0.98x，5KB 1.02x–1.05x）
 
 ## 负载均衡：默认交给 K8s
 
@@ -46,14 +46,13 @@ grpcx 不做请求级调度，负载均衡默认由 K8s 完成：
 
 ## Performance
 
-Benchmarks run on Intel i5-14600KF (Linux), same-host Docker bridge network. client benchmark container runs unconstrained, server containers each limited to 1 CPU (compose cpus: "1"). -cpu=N sets GOMAXPROCS=N: N parallel workers via b.RunParallel over a single client connection. Speedup > 1.0 means grpcx faster.
+Benchmarks run on Intel i5-14600KF (Linux), same-host Docker bridge network. client benchmark container runs unconstrained, server containers each limited to 1 CPU (compose cpus: "1"). -cpu=N sets GOMAXPROCS=N: N parallel workers via b.RunParallel over a single client connection. Speedup > 1.0 means grpcx faster. Every benchmark sends one untimed warmup call first, so the lazy connect of `grpc.NewClient` is not charged to the first measured call; the numbers below were measured against the library at tag `v1.16.22` with `-benchtime=10s -benchmem -count=1`, and only the client process is counted.
 
 ### startup
 ```bash
 docker compose up -d --build --wait grpc grpcx
-docker compose run bench-1k 
-docker compose run bench-5k 
-docker compose run bench-1024k 
+docker compose run --rm bench-grpcx
+docker compose run --rm bench-grpc
 ```
 
 `go test -bench` only reports the client side. To read what the server itself spends, set `GRPCX_STATS_ADDR` (e.g. `":9091"`) on either demo server; it then serves per-process counters at `/stats`: call count and peak in-flight, handler duration percentiles, heap allocation from `runtime/metrics`, container CPU from cgroup, and read/write syscall counters from `/proc/self/io`. Unset, the endpoint does not start and no interceptor is installed.
@@ -62,40 +61,40 @@ docker compose run bench-1024k
 
 | Payload | Concurrency | gRPC ns/op | grpcx ns/op | Speedup | gRPC QPS | grpcx QPS | gRPC allocs/op | grpcx allocs/op |
 |---------|-------------|------------|-------------|---------|----------|-----------|----------------|-----------------|
-| 1KB | 1 | 91,145 | 52,210 | 1.75x | 10,972 | 19,153 | 83 | 30 |
-| 1KB | 2 | 61,229 | 38,799 | 1.58x | 16,332 | 25,774 | 80 | 30 |
-| 1KB | 4 | 45,614 | 22,641 | 2.01x | 21,923 | 44,168 | 78 | 29 |
-| 1KB | 8 | 30,945 | 15,504 | 2.00x | 32,315 | 64,499 | 77 | 29 |
-| 1KB | 16 | 22,038 | 12,031 | 1.83x | 45,376 | 83,119 | 77 | 29 |
-| 1KB | 32 | 17,878 | 8,881 | 2.01x | 55,935 | 112,600 | 77 | 29 |
-| 1KB | 64 | 15,312 | 8,762 | 1.75x | 65,308 | 114,129 | 77 | 29 |
-| 1KB | 128 | 14,421 | 8,796 | 1.64x | 69,343 | 113,688 | 77 | 29 |
-| 1KB | 256 | 14,973 | 8,743 | 1.71x | 66,787 | 114,377 | 77 | 29 |
-| 5KB | 1 | 98,977 | 62,975 | 1.57x | 10,103 | 15,879 | 83 | 30 |
-| 5KB | 2 | 73,040 | 39,647 | 1.84x | 13,691 | 25,223 | 80 | 30 |
-| 5KB | 4 | 52,603 | 29,888 | 1.76x | 19,010 | 33,458 | 78 | 30 |
-| 5KB | 8 | 39,663 | 18,410 | 2.15x | 25,212 | 54,318 | 78 | 30 |
-| 5KB | 16 | 28,743 | 13,139 | 2.19x | 34,791 | 76,109 | 78 | 29 |
-| 5KB | 32 | 24,918 | 13,330 | 1.87x | 40,132 | 75,019 | 77 | 29 |
-| 5KB | 64 | 22,747 | 13,934 | 1.63x | 43,962 | 71,767 | 77 | 29 |
-| 5KB | 128 | 21,044 | 14,042 | 1.50x | 47,519 | 71,215 | 77 | 29 |
-| 5KB | 256 | 22,888 | 14,024 | 1.63x | 43,691 | 71,306 | 77 | 29 |
-| 1MB | 1 | 1,666,656 | 1,111,430 | 1.50x | 600 | 900 | 109 | 30 |
-| 1MB | 2 | 1,705,000 | 682,740 | 2.50x | 587 | 1,465 | 111 | 30 |
-| 1MB | 4 | 1,701,424 | 703,676 | 2.42x | 588 | 1,421 | 111 | 30 |
-| 1MB | 8 | 1,733,112 | 759,510 | 2.28x | 577 | 1,317 | 109 | 30 |
-| 1MB | 16 | 1,652,000 | 875,802 | 1.89x | 605 | 1,142 | 114 | 31 |
-| 1MB | 32 | 1,565,976 | 889,705 | 1.76x | 639 | 1,124 | 97 | 30 |
-| 1MB | 64 | 1,553,315 | 872,654 | 1.78x | 644 | 1,146 | 97 | 30 |
-| 1MB | 128 | 1,587,852 | 845,405 | 1.88x | 630 | 1,183 | 94 | 30 |
-| 1MB | 256 | 1,578,377 | 824,778 | 1.91x | 634 | 1,212 | 98 | 30 |
+| 1KB | 1 | 89,788 | 54,602 | 1.64x | 11,137 | 18,314 | 83 | 38 |
+| 1KB | 2 | 63,715 | 36,559 | 1.74x | 15,695 | 27,353 | 80 | 38 |
+| 1KB | 4 | 40,218 | 23,702 | 1.70x | 24,864 | 42,191 | 78 | 38 |
+| 1KB | 8 | 29,541 | 20,093 | 1.47x | 33,851 | 49,769 | 77 | 38 |
+| 1KB | 16 | 21,480 | 17,813 | 1.21x | 46,555 | 56,139 | 77 | 38 |
+| 1KB | 32 | 16,558 | 16,829 | 0.98x | 60,394 | 59,421 | 77 | 38 |
+| 1KB | 64 | 14,099 | 16,564 | 0.85x | 70,927 | 60,372 | 77 | 38 |
+| 1KB | 128 | 13,601 | 16,309 | 0.83x | 73,524 | 61,316 | 77 | 38 |
+| 1KB | 256 | 14,271 | 15,469 | 0.92x | 70,072 | 64,645 | 77 | 38 |
+| 5KB | 1 | 95,834 | 62,166 | 1.54x | 10,435 | 16,086 | 83 | 38 |
+| 5KB | 2 | 69,540 | 41,255 | 1.69x | 14,380 | 24,239 | 80 | 38 |
+| 5KB | 4 | 46,684 | 29,596 | 1.58x | 21,421 | 33,788 | 78 | 38 |
+| 5KB | 8 | 36,107 | 25,814 | 1.40x | 27,695 | 38,739 | 78 | 38 |
+| 5KB | 16 | 27,943 | 23,283 | 1.20x | 35,787 | 42,950 | 78 | 38 |
+| 5KB | 32 | 22,784 | 21,736 | 1.05x | 43,890 | 46,007 | 77 | 38 |
+| 5KB | 64 | 21,934 | 21,595 | 1.02x | 45,591 | 46,307 | 77 | 38 |
+| 5KB | 128 | 20,983 | 20,378 | 1.03x | 47,658 | 49,073 | 77 | 38 |
+| 5KB | 256 | 20,825 | 19,871 | 1.05x | 48,019 | 50,325 | 77 | 38 |
+| 1MB | 1 | 1,558,018 | 999,192 | 1.56x | 642 | 1,001 | 104 | 38 |
+| 1MB | 2 | 1,683,048 | 698,705 | 2.41x | 594 | 1,431 | 116 | 39 |
+| 1MB | 4 | 1,723,481 | 706,546 | 2.44x | 580 | 1,415 | 116 | 39 |
+| 1MB | 8 | 1,664,819 | 721,896 | 2.31x | 601 | 1,385 | 109 | 39 |
+| 1MB | 16 | 1,592,093 | 740,567 | 2.15x | 628 | 1,350 | 101 | 38 |
+| 1MB | 32 | 1,648,284 | 738,344 | 2.23x | 607 | 1,354 | 101 | 38 |
+| 1MB | 64 | 1,621,793 | 732,268 | 2.21x | 617 | 1,366 | 98 | 38 |
+| 1MB | 128 | 1,594,732 | 754,784 | 2.11x | 627 | 1,325 | 93 | 38 |
+| 1MB | 256 | 1,661,512 | 725,102 | 2.29x | 602 | 1,379 | 96 | 38 |
 
 ### Summary
 
-- **1KB**: grpcx leads at every concurrency level, speedup 1.58x–2.01x, peak QPS 114,377 at 256 workers.
-- **5KB**: grpcx leads at every concurrency level, speedup 1.50x–2.19x, peak QPS 76,109 at 16 workers.
-- **1MB**: grpcx leads at every concurrency level, speedup 1.50x–2.50x, latency 0.68–1.11 ms.
-- **Memory**: 29–31 allocs/op (vs gRPC 77–114) at every payload. B/op: 1KB 4.1–4.2KB vs 5.8–6.1KB, 5KB 12.4–12.6KB vs 10.0–10.4KB, 1MB 2.01–2.12MB vs 1.01–1.16MB. Fewer allocations, but the 5KB and 1MB rows carry roughly two payloads of buffer per call because proto.Marshal hands out a fresh payload buffer on every call; 1KB stays below gRPC.
+- **1KB**: grpcx leads from 1 to 16 workers (1.21x–1.74x). From 32 workers on, the single-CPU server is the ceiling and gRPC comes out slightly ahead (0.83x–0.98x). Peak QPS: grpcx 64,645 at 256 workers, gRPC 73,524 at 128.
+- **5KB**: grpcx leads at every concurrency level, 1.02x–1.69x, but from 32 workers on the two are level (grpcx peak 46,307 QPS at 64, gRPC 48,019 at 256).
+- **1MB**: grpcx leads at every concurrency level, 1.56x–2.44x, latency 0.70–1.00 ms vs gRPC 1.56–1.72 ms.
+- **Memory**: since CodecV2 a call no longer allocates a payload buffer of its own. `stdCodecV2.Marshal` sizes the message with `proto.Size`, takes a frame buffer from the process-wide pool (`mem.GetBuf`) and writes into it with `MarshalAppend`; `Free` hands the buffer back to the pool once the frame is sent. B/op is therefore at most one payload copy instead of two — over the whole matrix above: 1KB 3.4KB vs gRPC 5.9–6.2KB, 5KB 7.7KB vs 10.3–10.7KB, 1MB 1.05–1.07MB vs 1.06–1.19MB. That is about half of gRPC at 1KB, three quarters at 5KB, and level at 1MB, where what is left is the decoded reply. The older "roughly two payloads of buffer per call" reading belongs to the pre-CodecV2 path, where every `proto.Marshal` returned a fresh buffer; registering the byte-slice codec again brings that behaviour back and reproduces 2.17MB at 1MB (same host, loopback instead of the bridge network).
 
 ### cleanup
 ```bash

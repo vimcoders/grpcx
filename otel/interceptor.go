@@ -74,7 +74,7 @@ func WithUnaryClientLimInterceptor(burst int) grpcx.UnaryClientInterceptor {
 // The propagator supplies keys verbatim; this function neither reads nor mutates
 // metadata already attached to ctx.
 func WithCallOptions(ctx context.Context, propagators propagation.TextMapPropagator) grpcx.CallOption {
-	var md Metadatas
+	var md metadatas
 	propagators.Inject(ctx, &md)
 	return &grpcx.CallOptions{
 		Metadatas: md.MD,

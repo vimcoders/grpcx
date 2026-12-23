@@ -148,7 +148,7 @@ func TestClientStreamCloseSendCancelsAndDeregistersOnce(t *testing.T) {
 	s, recorder, cancel := newTestClientStream(context.Background())
 	defer cancel()
 	deleted := 0
-	s.deleteStream = func(id uint32) {
+	s.ds = func(id uint32) {
 		deleted++
 		if id != 2 {
 			t.Errorf("deleted id = %d, want 2", id)

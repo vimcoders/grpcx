@@ -74,14 +74,14 @@ func (md MD) Get(k string) string {
 // are collapsed rather than repeated. The returned slice is newly allocated and
 // does not share storage with md.
 func (md MD) Keys() []string {
-	var k []string
+	var out []string
 	for i := 0; i < len(md); i += 2 {
-		if ok := slices.Contains(k, md[i]); ok {
+		if ok := slices.Contains(out, md[i]); ok {
 			continue
 		}
-		k = append(k, md[i])
+		out = append(out, md[i])
 	}
-	return k
+	return out
 }
 
 // Clone returns an independent copy of md with the same length and capacity.
@@ -100,8 +100,10 @@ type metadataKey struct{}
 // element is visible through every context carrying the same MD. A nil MD stored
 // by WithMetadata is still reported present.
 func GetMetadata(ctx context.Context) (MD, bool) {
-	metadata, ok := ctx.Value(metadataKey{}).(MD)
-	return metadata, ok
+	if md, ok := ctx.Value(metadataKey{}).(MD); ok {
+		return md, true
+	}
+	return nil, false
 }
 
 // WithMetadata derives a context carrying md without copying it. A nil MD
@@ -115,14 +117,32 @@ func WithMetadata(ctx context.Context, md MD) context.Context {
 // not normalized and values are kept verbatim; when a key now appears twice, Get
 // still reports the earlier value.
 //
-// If ctx already carries metadata, AppendToContext clones that slice before
-// appending, so the parent context and its siblings keep their original pairs.
-// A present but nil MD is therefore treated as empty. Both branches validate kv
-// through Pairs, so an odd input count panics with ParsePairs's error.
+// If ctx already carries metadata, AppendToContext copies that slice into a new
+// one before appending, so the parent context and its siblings keep their
+// original pairs. A present but nil MD is therefore treated as empty. Both
+// branches validate kv through Pairs, so an odd input count panics with
+// ParsePairs's error.
 func AppendToContext(ctx context.Context, kv ...string) context.Context {
 	md, ok := GetMetadata(ctx)
 	if !ok {
 		return WithMetadata(ctx, Pairs(kv...))
 	}
-	return WithMetadata(ctx, append(md.Clone(), Pairs(kv...)...))
+	in := Join(md, Pairs(kv...))
+	return WithMetadata(ctx, in)
+}
+
+// Join concatenates the pairs of every md in argument order into a new MD,
+// keeping duplicates and never normalizing case. A repeated key therefore
+// appears once per occurrence, in the order given, and Get still reports the
+// first value.
+//
+// The result shares no storage with any argument, so appending to it or
+// mutating an element leaves the inputs untouched. Join with no arguments
+// returns an empty, non-nil MD.
+func Join(mds ...MD) MD {
+	out := MD{}
+	for _, md := range mds {
+		out = append(out, md...)
+	}
+	return out
 }

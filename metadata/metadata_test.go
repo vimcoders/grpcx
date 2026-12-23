@@ -175,6 +175,44 @@ func TestAppendToContextTreatsNilMetadataAsEmpty(t *testing.T) {
 	}
 }
 
+func TestJoinConcatenatesInArgumentOrder(t *testing.T) {
+	first := MD{"a", "1"}
+	second := MD{"b", "2", "a", "3"}
+	got := Join(first, second)
+	if want := (MD{"a", "1", "b", "2", "a", "3"}); !slices.Equal(got, want) {
+		t.Errorf("Join = %v, want %v", got, want)
+	}
+	if got.Get("a") != "1" {
+		t.Errorf("Get(a) = %q, want the first value", got.Get("a"))
+	}
+	if keys := got.Keys(); !slices.Equal(keys, []string{"a", "b"}) {
+		t.Errorf("Keys = %v, want a then b", keys)
+	}
+}
+
+func TestJoinDoesNotAliasItsInputs(t *testing.T) {
+	first := MD{"a", "1"}
+	got := Join(first, nil, MD{"b", "2"})
+	got[1] = "changed"
+	got = append(got, "c", "3")
+	if len(got) != 6 || got[4] != "c" || got[5] != "3" {
+		t.Errorf("appended Join result = %v, want the appended pair last", got)
+	}
+	if first[1] != "1" || len(first) != 2 {
+		t.Errorf("input metadata = %v, want it untouched", first)
+	}
+}
+
+func TestJoinWithoutArgumentsIsEmptyButNonNil(t *testing.T) {
+	got := Join()
+	if got == nil {
+		t.Fatal("Join() returned a nil MD")
+	}
+	if len(got) != 0 {
+		t.Errorf("Join() = %v, want an empty MD", got)
+	}
+}
+
 // oddPairs builds a one-element slice so the odd argument count is not a
 // compile-time literal that linters flag.
 func oddPairs() []string { return []string{"k"} }

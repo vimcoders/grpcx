@@ -34,17 +34,21 @@ import (
 // CallOption retains the method, allocated stream id and body subtype. Replies
 // share a single-slot receive channel owned by the connection's dispatch loop.
 //
+// ds deregisters the stream from that connection and cancel ends its context;
+// createUnary and createStream install both. sync.Once guards deregistration, so
+// repeated CloseSend calls still remove the stream once.
+//
 // Context, SendMsg, RecvMsg, CloseSend, Header and Trailer are implemented
 // directly. Header reports the request metadata; Trailer is always empty.
 type clientStream struct {
 	Sender
 	Options
-	sync.Once
 	CallOption
-	c            chan *reply
-	deleteStream func(id uint32)
-	ctx          context.Context
-	cancel       context.CancelFunc
+	c      chan *reply
+	ds     func(id uint32)
+	ctx    context.Context
+	cancel context.CancelFunc
+	sync.Once
 }
 
 // Header returns the request metadata as gRPC metadata pairs. grpcx carries no
@@ -71,8 +75,8 @@ func (s *clientStream) CloseSend() error {
 	s.Once.Do(func() {
 		in := api.CallOptions{}
 		s.apply(&in)
-		if s.deleteStream != nil {
-			s.deleteStream(in.StreamID)
+		if s.ds != nil {
+			s.ds(in.StreamID)
 		}
 	})
 	return nil

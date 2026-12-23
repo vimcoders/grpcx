@@ -17,7 +17,7 @@ func extract(ctx context.Context, propagators propagation.TextMapPropagator) con
 	if !ok {
 		return ctx
 	}
-	return propagators.Extract(ctx, &Metadatas{MD: md})
+	return propagators.Extract(ctx, &metadatas{MD: md})
 }
 
 // inject writes the current trace context into grpcx metadata and returns a
@@ -25,7 +25,7 @@ func extract(ctx context.Context, propagators propagation.TextMapPropagator) con
 // injection, so the parent context's map is not modified. A context without
 // metadata receives a newly initialized map.
 func inject(ctx context.Context, propagators propagation.TextMapPropagator) context.Context {
-	var md Metadatas
+	var md metadatas
 	propagators.Inject(ctx, &md)
 	return metadata.AppendToContext(ctx, md.MD...)
 }

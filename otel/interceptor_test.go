@@ -69,7 +69,7 @@ func TestUnaryServerInterceptorWithoutMetadataKeepsContext(t *testing.T) {
 
 func TestUnaryServerInterceptorExtractsRemoteTraceContext(t *testing.T) {
 	remote := testSpanContext(true)
-	var carrier Metadatas
+	var carrier metadatas
 	(&propagation.TraceContext{}).Inject(trace.ContextWithSpanContext(context.Background(), remote), &carrier)
 	if carrier.Get("traceparent") == "" {
 		t.Fatal("propagator did not inject traceparent")
@@ -164,7 +164,7 @@ func (orderedPropagator) Extract(ctx context.Context, _ propagation.TextMapCarri
 
 func (orderedPropagator) Fields() []string { return []string{"Z-Key", "A-Key"} }
 
-var _ propagation.TextMapCarrier = (*Metadatas)(nil)
+var _ propagation.TextMapCarrier = (*metadatas)(nil)
 var _ propagation.TextMapPropagator = orderedPropagator{}
 
 func TestWithCallOptionsInjectsTraceMetadata(t *testing.T) {
@@ -188,7 +188,7 @@ func TestWithCallOptionsPreservesInjectionOrderAndDuplicateKeys(t *testing.T) {
 }
 
 func TestMetadatasCarrierReadWrite(t *testing.T) {
-	var carrier Metadatas
+	var carrier metadatas
 	carrier.Set("Z-Key", "first")
 	carrier.Set("A-Key", "second")
 	carrier.Set("Z-Key", "last")
@@ -212,7 +212,7 @@ func TestMetadatasCarrierReadWrite(t *testing.T) {
 		t.Error("mutating Keys result changed the carrier")
 	}
 
-	var empty Metadatas
+	var empty metadatas
 	if empty.Get("missing") != "" || empty.Keys() != nil {
 		t.Errorf("empty carrier Get/Keys = %q/%v", empty.Get("missing"), empty.Keys())
 	}

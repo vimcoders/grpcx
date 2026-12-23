@@ -201,13 +201,13 @@ func (c *client) createUnary(ctx context.Context, opts ...CallOption) (*clientSt
 	}
 	MergeCallOptions(in, opts...)
 	s := clientStream{
-		cancel:       cancel,
-		ctx:          childCtx,
-		Options:      c.Options,
-		deleteStream: c.deleteStream,
-		c:            make(chan *reply, 1),
-		Sender:       c.SendCloser,
-		CallOption:   WithCallOptions(in),
+		cancel:     cancel,
+		ctx:        childCtx,
+		Options:    c.Options,
+		ds:         c.deleteStream,
+		c:          make(chan *reply, 1),
+		Sender:     c.SendCloser,
+		CallOption: WithCallOptions(in),
 	}
 	c.streams[c.unaryID] = &s
 	c.unaryID += 2
@@ -251,13 +251,13 @@ func (c *client) createStream(ctx context.Context, method string, opts ...CallOp
 	}
 	MergeCallOptions(in, opts...)
 	s := clientStream{
-		cancel:       cancel,
-		ctx:          childCtx,
-		Options:      c.Options,
-		deleteStream: c.deleteStream,
-		c:            make(chan *reply, 1),
-		Sender:       c.SendCloser,
-		CallOption:   WithCallOptions(in),
+		cancel:     cancel,
+		ctx:        childCtx,
+		Options:    c.Options,
+		ds:         c.deleteStream,
+		c:          make(chan *reply, 1),
+		Sender:     c.SendCloser,
+		CallOption: WithCallOptions(in),
 	}
 	c.streams[c.streamID] = &s
 	c.streamID += 2
